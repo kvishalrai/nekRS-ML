@@ -10,6 +10,27 @@
 smartredis_data *sr = new smartredis_data;
 SmartRedis::Client *client_ptr = nullptr;
 
+// Inference GPU of this rank: ranks share the model copies model.GPU:i of the co-located DB round-robin
+static int infer_ngpu = -1; // number of model copies, -1 until looked up
+static int infer_local_rank = 0; // node-local rank, set in init_client
+static int infer_nlocal = 1; // ranks on this node, set in init_client
+
+static void run_model_local(const std::string &in_key, const std::string &out_key)
+{
+  if (infer_ngpu < 0) { // first call, not collective: ranks without wall points never get here
+    infer_ngpu = 0;
+    while (infer_ngpu < infer_nlocal && client_ptr->model_exists("model.GPU:" + std::to_string(infer_ngpu)))
+      infer_ngpu++;
+    if (infer_local_rank == 0)
+      printf("smartredis: rank %d, inference on %d GPU(s) of its node\n", platform->comm.mpiRank,
+             infer_ngpu > 1 ? infer_ngpu : 1);
+  }
+  if (infer_ngpu > 1)
+    client_ptr->run_model_multigpu("model", {in_key}, {out_key}, infer_local_rank, 0, infer_ngpu);
+  else
+    client_ptr->run_model("model", {in_key}, {out_key});
+}
+
 // Initialize the SmartRedis client and the smartredis struct
 void smartredis::init_client(nrs_t *nrs)
 {
@@ -18,6 +39,12 @@ void smartredis::init_client(nrs_t *nrs)
 
   if (client_ptr)
     return;
+
+  MPI_Comm node;
+  MPI_Comm_split_type(platform->comm.mpiComm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node);
+  MPI_Comm_rank(node, &infer_local_rank);
+  MPI_Comm_size(node, &infer_nlocal);
+  MPI_Comm_free(&node);
 
   sr->npts_per_tensor = nrs->fieldOffset;
   sr->num_tot_tensors = size;
@@ -154,12 +181,7 @@ void smartredis::put_wallModel_done(int nsamples)
   MPI_Barrier(platform->comm.mpiComm);
 }
 
-// Inference. Only ranks that own wall points talk to the DB, each with its
-// own keys, so there is no MPI collective in here (a barrier inside the
-// npts > 0 branch would deadlock, as in SOD2D before its fix). Keys carry
-// the step and are deleted after use so the DB does not grow.
-// float32: the tensors are float, as SOD2D (rp = 4) sends them, so a model
-// exported from SOD2D (traced in float32) runs unchanged.
+// Inference on ranks with wall points only (no MPI collective); float32 tensors match SOD2D-exported models
 void smartredis::run_wallModel(int tstep, int npts, int num_inputs, const double *inputs, int num_outputs,
                                double *outputs, bool float32)
 {
@@ -175,7 +197,7 @@ void smartredis::run_wallModel(int tstep, int npts, int num_inputs, const double
     std::vector<float> in(inputs, inputs + nin), out(nout);
     client_ptr->put_tensor(in_key, in.data(), {(size_t)npts, (size_t)num_inputs}, SRTensorTypeFloat,
                            SRMemLayoutContiguous);
-    client_ptr->run_model("model", {in_key}, {out_key});
+    run_model_local(in_key, out_key);
     // contiguous destination: SmartRedis wants its total length, not the shape
     client_ptr->unpack_tensor(out_key, out.data(), {nout}, SRTensorTypeFloat, SRMemLayoutContiguous);
     std::copy(out.begin(), out.end(), outputs);
@@ -183,7 +205,7 @@ void smartredis::run_wallModel(int tstep, int npts, int num_inputs, const double
   else {
     client_ptr->put_tensor(in_key, (void *)inputs, {(size_t)npts, (size_t)num_inputs}, SRTensorTypeDouble,
                            SRMemLayoutContiguous);
-    client_ptr->run_model("model", {in_key}, {out_key});
+    run_model_local(in_key, out_key);
     client_ptr->unpack_tensor(out_key, outputs, {nout}, SRTensorTypeDouble, SRMemLayoutContiguous);
   }
   client_ptr->delete_tensor(in_key);
