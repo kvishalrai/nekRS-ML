@@ -1,0 +1,41 @@
+// Wall-shear BC: tau_w = rho u_tau^2 u_t/|u_t| (linear law below y+ = 5), traction -tau_w in usrwrk 0..2
+@kernel void wallModelApply(const dlong nWall,
+                            const int K,
+                            const dlong nAlloc,
+                            const dlong offset,
+                            const dfloat nu,
+                            const dfloat rho,
+                            const dlong utauOff,
+                            const dlong utauStride,
+                            @ restrict const dfloat *witU,
+                            @ restrict const dfloat *wallN,
+                            @ restrict const dfloat *wallT1,
+                            @ restrict const dfloat *ys,
+                            @ restrict const dlong *wallToV,
+                            @ restrict const dfloat *utau,
+                            @ restrict dfloat *tauMag,
+                            @ restrict dfloat *tauT1,
+                            @ restrict dfloat *usrwrk)
+{
+  for (dlong n = 0; n < nWall; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < nWall) {
+      const dlong p = n * K + K - 1;
+      const dfloat n0 = wallN[3 * n + 0], n1 = wallN[3 * n + 1], n2 = wallN[3 * n + 2];
+      const dfloat u0 = witU[0 * nAlloc + p], u1 = witU[1 * nAlloc + p], u2 = witU[2 * nAlloc + p];
+      const dfloat un = u0 * n0 + u1 * n1 + u2 * n2;
+      const dfloat t0 = u0 - un * n0, t1 = u1 - un * n1, t2 = u2 - un * n2;
+      const dfloat U = sqrt(t0 * t0 + t1 * t1 + t2 * t2);
+      const dfloat y = ys[p];
+      const dfloat ut = utau[utauOff + n * utauStride];
+      dfloat tmag = 0;
+      if (U > 1.0e-10)
+        tmag = (y * ut / nu < 5.0) ? rho * nu / y : rho * ut * ut / U;
+      const dlong v = wallToV[n];
+      usrwrk[v + 0 * offset] = -tmag * t0;
+      usrwrk[v + 1 * offset] = -tmag * t1;
+      usrwrk[v + 2 * offset] = -tmag * t2;
+      tauMag[n] = tmag * U;
+      tauT1[v] = tmag * (t0 * wallT1[3 * n + 0] + t1 * wallT1[3 * n + 1] + t2 * wallT1[3 * n + 2]);
+    }
+  }
+}

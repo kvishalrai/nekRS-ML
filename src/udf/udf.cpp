@@ -344,7 +344,8 @@ void udfBuild(const std::string& _udfFile, setupAide &options)
             {"nekrs_lowMach_hpp_"     , "lowMach::buildKernel"},
             {"nekrs_velRecycling_hpp_", "velRecycling::buildKernel"},
             {"nekrs_lpm_hpp_"         , "lpm_t::registerKernels"},
-            {"nekrs_sgsmodel_hpp_"    , "sgsModel::buildKernel"}
+            {"nekrs_sgsmodel_hpp_"    , "sgsModel::buildKernel"},
+            {"nekrs_wallmodelml_hpp_" , "wallModelML::buildKernel"}
           };
 
           f << "void UDF_AutoLoadPlugins(occa::properties& kernelInfo)" << std::endl

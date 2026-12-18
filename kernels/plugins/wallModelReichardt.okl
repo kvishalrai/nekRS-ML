@@ -1,0 +1,48 @@
+// Reichardt law solved for u_tau by Newton iteration, line-by-line port of SOD2D reichardt_utau
+@kernel void wallModelReichardt(const dlong nPts,
+                                const int K,
+                                const int nIn,
+                                const dfloat nu,
+                                @ restrict const dfloat *Us,
+                                @ restrict const dfloat *ys,
+                                @ restrict dfloat *inputs)
+{
+  for (dlong p = 0; p < nPts; ++p; @tile(p_blockSize, @outer, @inner)) {
+    if (p < nPts) {
+      const dfloat U = Us[p];
+      const dfloat y = ys[p];
+      dfloat utau = 0;
+      if (y > 0 && U > 1.0e-10) {
+        utau = sqrt(U * nu / y);
+        if (utau * y / nu > 5.0) {
+          const dfloat vkinv = 1.0 / 0.41;
+          const dfloat onovu = 1.0 / U;
+          const dfloat xmuit = y / nu;
+          const dfloat oneoe = 1.0 / 11.0;
+          dfloat parco = 1.0;
+          int itera = 0;
+          while (parco >= 1.0e-6 && itera < 100) {
+            itera++;
+            utau = (utau > 0) ? utau : 0;
+            const dfloat yplus = utau * xmuit;
+            const dfloat ypele = yplus * oneoe;
+            const dfloat ypel2 = (ypele < 20) ? ypele : 20;
+            const dfloat expye = exp(-ypel2);
+            const dfloat yplu2 = (yplus < 70) ? yplus : 70;
+            const dfloat expyt = exp(-yplu2 * 0.33);
+            const dfloat firsl = vkinv * log(1.0 + 0.4 * yplus);
+            const dfloat fdvfr = utau * (firsl + 7.8 * (1.0 - expye - ypele * expyt)) - U;
+            const dfloat diffd = firsl + vkinv * 0.4 * yplus / (1.0 + 0.4 * yplus) +
+                                 7.8 * (1.0 - expye * (1.0 - ypele) - ypele * expyt * (2.0 - yplus * 0.33));
+            const dfloat devfr = -fdvfr / diffd;
+            parco = fabs(devfr * onovu);
+            utau = utau + devfr;
+          }
+        }
+      }
+      const dlong n = p / K;
+      const int k = p - n * K;
+      inputs[n * nIn + k * 7 + 6] = utau;
+    }
+  }
+}

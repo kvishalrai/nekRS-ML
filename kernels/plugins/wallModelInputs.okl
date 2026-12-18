@@ -1,0 +1,48 @@
+// Wall-model inputs (7 columns per witness point) and wall-parallel speed Us, one thread per wall node
+@kernel void wallModelInputs(const dlong nWall,
+                             const int K,
+                             const dlong nAlloc,
+                             const int nIn,
+                             const int projectNormal,
+                             @ restrict const dfloat *witU,
+                             @ restrict const dfloat *witGP,
+                             @ restrict const dfloat *wallN,
+                             @ restrict const dfloat *wallT1,
+                             @ restrict const dfloat *wallT2,
+                             @ restrict dfloat *inputs,
+                             @ restrict dfloat *Us)
+{
+  for (dlong n = 0; n < nWall; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < nWall) {
+      const dfloat n0 = wallN[3 * n + 0], n1 = wallN[3 * n + 1], n2 = wallN[3 * n + 2];
+      const dfloat a0 = wallT1[3 * n + 0], a1 = wallT1[3 * n + 1], a2 = wallT1[3 * n + 2];
+      const dfloat b0 = wallT2[3 * n + 0], b1 = wallT2[3 * n + 1], b2 = wallT2[3 * n + 2];
+      for (int k = 0; k < K; ++k) {
+        const dlong p = n * K + k;
+        const dfloat u0 = witU[0 * nAlloc + p], u1 = witU[1 * nAlloc + p], u2 = witU[2 * nAlloc + p];
+        const dfloat g0 = witGP[0 * nAlloc + p], g1 = witGP[1 * nAlloc + p], g2 = witGP[2 * nAlloc + p];
+        const dfloat un = u0 * n0 + u1 * n1 + u2 * n2;
+        const dfloat t0 = u0 - un * n0, t1 = u1 - un * n1, t2 = u2 - un * n2;
+        Us[p] = sqrt(t0 * t0 + t1 * t1 + t2 * t2);
+
+        const dlong r = n * nIn + k * 7;
+        if (projectNormal) {
+          inputs[r + 0] = u0 * a0 + u1 * a1 + u2 * a2;
+          inputs[r + 1] = un;
+          inputs[r + 2] = u0 * b0 + u1 * b1 + u2 * b2;
+          inputs[r + 3] = g0 * a0 + g1 * a1 + g2 * a2;
+          inputs[r + 4] = g0 * n0 + g1 * n1 + g2 * n2;
+          inputs[r + 5] = g0 * b0 + g1 * b1 + g2 * b2;
+        }
+        else {
+          inputs[r + 0] = u0;
+          inputs[r + 1] = u1;
+          inputs[r + 2] = u2;
+          inputs[r + 3] = g0;
+          inputs[r + 4] = g1;
+          inputs[r + 5] = g2;
+        }
+      }
+    }
+  }
+}

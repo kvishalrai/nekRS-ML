@@ -42,6 +42,17 @@ occa::memory o_Sij;               // 6 x fieldOffset (element-local, not smoothe
 occa::memory o_witU, o_witGP;     // 3 x max(nPts,1)
 bool walaveStarted = false;
 
+// Device side of the per-wall-node work (inputs, Reichardt law, wall stress)
+occa::kernel inputsKernel, reichardtKernel, applyKernel;
+occa::memory o_wallN, o_wallT1, o_wallT2; // nWall x 3
+occa::memory o_wallYs;                    // nWall x K
+occa::memory o_wallToV;                   // nWall
+occa::memory o_inputs;                    // nWall x 7K, row major (as inputData)
+occa::memory o_Us;                        // nWall x K
+occa::memory o_utau;                      // nWall (network output)
+occa::memory o_tauMag;                    // nWall, |tau_w| applied (monitor)
+occa::memory o_tauT1;                     // volume field, tau_w . t1 at the wall nodes (statistics)
+
 int sampleIndex = 0;
 // never destroyed: closed in finalize(), before MPI_Finalize
 witnessH5_t *witness = nullptr;
@@ -82,6 +93,8 @@ void readConfig()
   par->extract(sec, "wm_continue_witness", cfg.continueWitness);
   par->extract(sec, "wm_witness_flush", cfg.witnessFlush);
   par->extract(sec, "wm_witness_dtype", cfg.witnessDtype);
+  par->extract(sec, "wm_cost_timers", cfg.costTimers);
+  par->extract(sec, "wm_cost_skip", cfg.costSkip);
 
   auto check = [](bool ok, const std::string &msg) {
     nrsCheck(!ok, platform->comm.mpiComm, EXIT_FAILURE, "[WALLMODEL] %s\n", msg.c_str());
@@ -111,9 +124,7 @@ void readConfig()
 #endif
 }
 
-// Same frame as SOD2D wm_wall_basis: t1 = reference axis projected on the
-// wall plane (x, or z where the wall is nearly normal to x), t2 = t1 x n.
-// A fixed reference axis keeps the frame identical along a wall.
+// SOD2D wm_wall_basis: t1 = x (z where |n_x| >= 0.9) projected on the wall, t2 = t1 x n
 void wallBasis(const dfloat n[3], dfloat t1[3], dfloat t2[3])
 {
   dfloat ref[3] = {1, 0, 0};
@@ -219,8 +230,7 @@ void setupInterpolation(nrs_t *nrs)
   o_witU = platform->device.malloc(3 * nAlloc * sizeof(dfloat));
   o_witGP = platform->device.malloc(3 * nAlloc * sizeof(dfloat));
 
-  // Self-check: interpolate the coordinates back to the witness points.
-  // A point findpts could not locate (outside the mesh) shows up here.
+  // Self-check: interpolated coordinates reveal witness points findpts could not locate
   occa::memory o_xyz = platform->device.malloc(3 * nrs->fieldOffset * sizeof(dfloat));
   o_xyz.copyFrom(mesh->o_x, mesh->Nlocal * sizeof(dfloat), 0 * nrs->fieldOffset * sizeof(dfloat));
   o_xyz.copyFrom(mesh->o_y, mesh->Nlocal * sizeof(dfloat), 1 * nrs->fieldOffset * sizeof(dfloat));
@@ -243,7 +253,68 @@ void setupInterpolation(nrs_t *nrs)
            "wallModelML: witness points not found in the mesh (max error %g)\n", errMax);
 }
 
-// Fields the sample is taken from: instantaneous u/p or the walave filter.
+// Cost timers (cfg.costTimers): seconds summed over the timed steps on this rank
+struct costTimers_t {
+  double iter = 0, sample = 0, law = 0, infer = 0, apply = 0, tPrev = 0;
+  int n = 0, cnt = 0;
+} cost;
+double lawTime = 0; // Reichardt-law part of the last sampleInputs call (timed only with cost timers)
+
+double costNow()
+{
+  platform->device.finish();
+  return MPI_Wtime();
+}
+
+void setupDevice()
+{
+  const size_t n1 = std::max(nWall, 1);
+  const size_t nk = std::max(nWall * K, 1);
+  auto put = [](const std::vector<dfloat> &h, size_t n) {
+    occa::memory m = platform->device.malloc(n * sizeof(dfloat));
+    if (!h.empty())
+      m.copyFrom(h.data(), h.size() * sizeof(dfloat));
+    return m;
+  };
+  o_wallN = put(wallN, 3 * n1);
+  o_wallT1 = put(wallT1, 3 * n1);
+  o_wallT2 = put(wallT2, 3 * n1);
+  o_wallYs = put(wallYs, nk);
+  o_wallToV = platform->device.malloc(n1 * sizeof(dlong));
+  if (nWall > 0)
+    o_wallToV.copyFrom(wallToV.data(), nWall * sizeof(dlong));
+  o_inputs = platform->device.malloc(n1 * wallModelML::numInputs() * sizeof(dfloat));
+  o_Us = platform->device.malloc(nk * sizeof(dfloat));
+  o_utau = platform->device.malloc(n1 * sizeof(dfloat));
+  o_tauMag = platform->device.malloc(n1 * sizeof(dfloat));
+}
+
+void setupTauT1(nrs_t *nrs)
+{
+  o_tauT1 = platform->device.malloc(nrs->fieldOffset * sizeof(dfloat));
+  platform->linAlg->fill(nrs->fieldOffset, 0.0, o_tauT1);
+}
+
+// Input table device -> host (SmartRedis inference, training data, monitor)
+void inputsToHost()
+{
+  if (nWall > 0)
+    o_inputs.copyTo(inputData.data(), inputData.size() * sizeof(dfloat));
+}
+
+// Traction BC on the device from u_tau = src[off + n * stride]
+void applyDevice(nrs_t *nrs, occa::memory &o_src, dlong off, dlong stride)
+{
+  if (nWall == 0)
+    return;
+  dfloat rho = 1;
+  platform->options.getArgs("DENSITY", rho);
+  const dlong nAlloc = std::max(nPts, 1);
+  applyKernel(nWall, K, nAlloc, nrs->fieldOffset, nuRef, rho, off, stride, o_witU, o_wallN, o_wallT1, o_wallYs,
+              o_wallToV, o_src, o_tauMag, o_tauT1, nrs->o_usrwrk);
+}
+
+// Fields the sample is taken from: instantaneous u/p or the walave filter
 void sampleFields(nrs_t *nrs, occa::memory &o_U, occa::memory &o_P)
 {
   if (cfg.sampleField == "walave") {
@@ -268,10 +339,17 @@ const std::vector<dfloat> &inputs() { return inputData; }
 const std::vector<dfloat> &outputs() { return outputData; }
 const std::vector<dfloat> &staticData() { return staticCols; }
 const std::vector<dlong> &wallVolumeIndex() { return wallToV; }
+occa::memory o_wallShearT1() { return o_tauT1; }
 
-// Reichardt law-of-the-wall solve for u_tau, a line-by-line port of SOD2D
-// reichardt_utau (mod_wall_model.f90) so the u_tau^R input column is the
-// same function in both codes.
+void buildKernel(occa::properties kernelInfo)
+{
+  const std::string path = getenv("NEKRS_KERNEL_DIR") + std::string("/plugins/");
+  inputsKernel = platform->device.buildKernel(path + "wallModelInputs.okl", kernelInfo, true);
+  reichardtKernel = platform->device.buildKernel(path + "wallModelReichardt.okl", kernelInfo, true);
+  applyKernel = platform->device.buildKernel(path + "wallModelApply.okl", kernelInfo, true);
+}
+
+// Reichardt law solved for u_tau, line-by-line port of SOD2D reichardt_utau (host copy of the kernel)
 dfloat reichardtUtau(dfloat Us, dfloat y, dfloat nu)
 {
   if (!(y > 0 && Us > 1.0e-10))
@@ -318,6 +396,10 @@ void setup(nrs_t *nrs)
 
   setupWallPoints(nrs);
   setupInterpolation(nrs);
+  nrsCheck(!inputsKernel.isInitialized(), platform->comm.mpiComm, EXIT_FAILURE, "%s\n",
+           "wallModelML: kernels not built (include wallModelML.hpp in the .udf)");
+  setupDevice();
+  setupTauT1(nrs);
 
   const auto fieldBytes = nrs->fieldOffset * sizeof(dfloat);
   o_gradP = platform->device.malloc(3 * fieldBytes);
@@ -451,8 +533,7 @@ void sampleInputs(nrs_t *nrs)
   occa::memory o_U, o_P;
   sampleFields(nrs, o_U, o_P);
 
-  // grad(p): element gradient, then averaged across elements (as SOD2D's
-  // eval_gradient on the nodal field)
+  // grad(p): element gradient averaged across elements, as SOD2D eval_gradient
   nrs->gradientVolumeKernel(mesh->Nelements, mesh->o_vgeo, mesh->o_D, nrs->fieldOffset, o_P, o_gradP);
   oogs::startFinish(o_gradP, nrs->NVfields, nrs->fieldOffset, ogsDfloat, ogsAdd, nrs->gsh);
   platform->linAlg->axmyVector(mesh->Nlocal, nrs->fieldOffset, 0, 1.0, mesh->o_invLMM, o_gradP);
@@ -461,27 +542,14 @@ void sampleInputs(nrs_t *nrs)
   const dlong nAlloc = std::max(nPts, 1);
   interp->eval(nrs->NVfields, nrs->fieldOffset, o_U, nAlloc, o_witU);
   interp->eval(nrs->NVfields, nrs->fieldOffset, o_gradP, nAlloc, o_witGP);
-  std::vector<dfloat> u(3 * nAlloc), gp(3 * nAlloc);
-  o_witU.copyTo(u.data());
-  o_witGP.copyTo(gp.data());
-
-  const int nIn = numInputs();
-  for (int n = 0; n < nWall; n++) {
-    const dfloat *nn = &wallN[3 * n];
-    for (int k = 0; k < K; k++) {
-      const int p = n * K + k;
-      const dfloat uk[3] = {u[0 * nAlloc + p], u[1 * nAlloc + p], u[2 * nAlloc + p]};
-      const dfloat gk[3] = {gp[0 * nAlloc + p], gp[1 * nAlloc + p], gp[2 * nAlloc + p]};
-      const dfloat un = uk[0] * nn[0] + uk[1] * nn[1] + uk[2] * nn[2];
-      const dfloat ut[3] = {uk[0] - un * nn[0], uk[1] - un * nn[1], uk[2] - un * nn[2]};
-      const dfloat Us = std::sqrt(ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]);
-
-      dfloat *row = &inputData[static_cast<size_t>(n) * nIn + k * inputsPerPoint];
-      toOutputFrame(n, uk, row + colVel);
-      toOutputFrame(n, gk, row + colGradP);
-      row[colUtauR] = reichardtUtau(Us, wallYs[p], nuRef);
-    }
-  }
+  // Inputs and the Reichardt column on the device; copied to the host only where needed (inputsToHost)
+  if (nWall > 0)
+    inputsKernel(nWall, K, nAlloc, numInputs(), (int)cfg.projectNormal, o_witU, o_witGP, o_wallN, o_wallT1, o_wallT2,
+                 o_inputs, o_Us);
+  const double tl0 = cfg.costTimers ? costNow() : 0;
+  if (nWall > 0)
+    reichardtKernel(nWall * K, K, numInputs(), nuRef, o_Us, o_wallYs, o_inputs);
+  lawTime = cfg.costTimers ? costNow() - tl0 : 0;
 }
 
 void sampleTarget(nrs_t *nrs)
@@ -490,9 +558,7 @@ void sampleTarget(nrs_t *nrs)
   occa::memory o_U, o_P;
   sampleFields(nrs, o_U, o_P);
 
-  // Element-local strain rate at the wall node of the wall element, as in
-  // SOD2D wmodel_surf (no averaging across elements): S_ij = (du_i/dx_j + du_j/dx_i)/2,
-  // layout S11 S22 S33 S12 S23 S13
+  // Element-local strain rate at the wall node, as SOD2D wmodel_surf; layout S11 S22 S33 S12 S23 S13
   nrs->SijOijKernel(mesh->Nelements, nrs->fieldOffset, 0, 0, mesh->o_vgeo, mesh->o_D, o_U, o_Sij);
 
   std::vector<dfloat> S(6 * nrs->fieldOffset), mue(nrs->fieldOffset);
@@ -505,8 +571,7 @@ void sampleTarget(nrs_t *nrs)
     const dfloat *nn = &wallN[3 * n];
     const dfloat s11 = S[v + 0 * off], s22 = S[v + 1 * off], s33 = S[v + 2 * off];
     const dfloat s12 = S[v + 3 * off], s23 = S[v + 4 * off], s13 = S[v + 5 * off];
-    // tau.n_in with tau = 2 mu_eff S (incompressible: no divergence term);
-    // mue holds the effective viscosity of the momentum equation (incl. SGS)
+    // tau.n_in with tau = 2 mu_eff S; mue is the effective viscosity including SGS
     const dfloat twoMu = 2 * mue[v];
     const dfloat tv[3] = {twoMu * (s11 * nn[0] + s12 * nn[1] + s13 * nn[2]),
                           twoMu * (s12 * nn[0] + s22 * nn[1] + s23 * nn[2]),
@@ -517,39 +582,12 @@ void sampleTarget(nrs_t *nrs)
   }
 }
 
-// Traction on the fluid from u_tau at each wall node, direction from the
-// tangential velocity at the outermost off-wall point (where the model
-// inputs are sampled, as SOD2D evalWallModelML):
-//   tau_w = rho u_tau^2 u_t/|u_t|, or rho nu u_t/y below y+ = 5 (linear
-//   law, as SOD2D evalWallModelReichardt); the BC traction is -tau_w.
+// Wall-shear BC from host u_tau values (see wallModelApply.okl)
 void applyWallShear(nrs_t *nrs, const std::vector<dfloat> &utau)
 {
-  std::vector<dfloat> u(3 * std::max(nPts, 1));
-  o_witU.copyTo(u.data());
-  const dlong nAlloc = std::max(nPts, 1);
-  const dlong off = nrs->fieldOffset;
-  dfloat rho = 1;
-  platform->options.getArgs("DENSITY", rho);
-
-  for (int n = 0; n < nWall; n++) {
-    const int p = n * K + K - 1; // k = K
-    const dfloat *nn = &wallN[3 * n];
-    const dfloat uk[3] = {u[0 * nAlloc + p], u[1 * nAlloc + p], u[2 * nAlloc + p]};
-    const dfloat un = uk[0] * nn[0] + uk[1] * nn[1] + uk[2] * nn[2];
-    const dfloat ut[3] = {uk[0] - un * nn[0], uk[1] - un * nn[1], uk[2] - un * nn[2]};
-    const dfloat Us = std::sqrt(ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]);
-    const dfloat y = wallYs[p];
-    const dfloat ut1 = utau[n];
-
-    dfloat tmag = 0;
-    if (Us > 1.0e-10) {
-      tmag = (y * ut1 / nuRef < 5.0) ? rho * nuRef / y : rho * ut1 * ut1 / Us;
-    }
-    const dlong v = wallToV[n];
-    for (int d = 0; d < 3; d++)
-      nrs->usrwrk[v + d * off] = -tmag * ut[d];
-  }
-  nrs->o_usrwrk.copyFrom(nrs->usrwrk, 3 * off * sizeof(dfloat));
+  if (nWall > 0)
+    o_utau.copyFrom(utau.data(), nWall * sizeof(dfloat));
+  applyDevice(nrs, o_utau, 0, 1);
 }
 
 void executeStep(nrs_t *nrs, dfloat time, int tstep)
@@ -562,9 +600,10 @@ void executeStep(nrs_t *nrs, dfloat time, int tstep)
   if (cfg.mode == "train") {
     if (tstep > 0 && tstep % cfg.leapWitSave == 0) {
       sampleInputs(nrs);
+      inputsToHost();
       sampleTarget(nrs);
       {
-        // monitor: wall-node means of the target and of u_tau^R at point 1
+        // Monitor: wall-node means of the target and of u_tau^R at point 1
         double sums[5] = {0, 0, 0, 0, (double)nWall};
         for (int n = 0; n < nWall; n++) {
           for (int j = 0; j < numOutputs; j++)
@@ -577,7 +616,7 @@ void executeStep(nrs_t *nrs, dfloat time, int tstep)
                  sampleIndex, tstep, time, sums[0] / sums[4], sums[1] / sums[4], sums[2] / sums[4],
                  sums[3] / sums[4]);
       }
-      // one row per wall node: inputs then outputs
+      // One row per wall node: inputs then outputs
       std::vector<dfloat> rows(static_cast<size_t>(nWall) * (numInputs() + numOutputs));
       const int nc = numInputs() + numOutputs;
       for (int n = 0; n < nWall; n++) {
@@ -602,36 +641,82 @@ void executeStep(nrs_t *nrs, dfloat time, int tstep)
       finalize(nrs);
   }
   else if (cfg.mode == "infer") {
+    // Cost timers: iteration = wall time between successive calls
+    bool timed = false;
+    if (cfg.costTimers && tstep > 0) {
+      const double t = costNow();
+      cost.cnt++;
+      if (cost.cnt == cfg.costSkip) {
+        cost = costTimers_t{};
+        cost.cnt = cfg.costSkip;
+      }
+      else if (cost.cnt > cfg.costSkip) {
+        cost.iter += t - cost.tPrev;
+        cost.n++;
+      }
+      cost.tPrev = t;
+      timed = cost.cnt >= cfg.costSkip;
+    }
     // tstep 0 (the call before the time loop) sets the BC for the first step
     if (tstep % cfg.inferStride == 0) {
+      const double t0 = timed ? costNow() : 0;
       sampleInputs(nrs);
-      std::vector<dfloat> utau(nWall, 0);
+      const double t1 = timed ? costNow() : 0;
+      std::vector<dfloat> utau;
+      double t2 = 0;
       if (cfg.inferenceBackend == "reichardt") {
-        for (int n = 0; n < nWall; n++)
-          utau[n] = inputData[static_cast<size_t>(n) * numInputs() + colUtauR];
+        t2 = timed ? costNow() : 0;
+        applyDevice(nrs, o_inputs, colUtauR, numInputs());
       }
       else {
 #ifdef ENABLE_SMARTREDIS
+        // Inputs device -> host, inference in the database, u_tau host -> device
+        utau.assign(nWall, 0);
+        inputsToHost();
         smartredis::run_wallModel(tstep, nWall, numInputs(), inputData.data(), numInferOutputs, utau.data(),
                                   cfg.inferDtype == "float32");
+        if (nWall > 0)
+          o_utau.copyFrom(utau.data(), nWall * sizeof(dfloat));
 #endif
+        t2 = timed ? costNow() : 0;
+        applyDevice(nrs, o_utau, 0, 1);
       }
-      applyWallShear(nrs, utau);
+      if (timed) {
+        const double t3 = costNow();
+        cost.sample += (t1 - t0) - lawTime;
+        cost.law += lawTime;
+        cost.infer += t2 - t1;
+        cost.apply += t3 - t2;
+      }
+      if (cfg.costTimers && nrs->lastStep && cost.n > 0) {
+        double loc[5] = {cost.iter, cost.sample, cost.law, cost.infer, cost.apply}, glo[5];
+        for (double &v : loc)
+          v /= cost.n;
+        MPI_Allreduce(loc, glo, 5, MPI_DOUBLE, MPI_MAX, platform->comm.mpiComm);
+        long long nw = nWall, nwg = 0;
+        MPI_Allreduce(&nw, &nwg, 1, MPI_LONG_LONG, MPI_SUM, platform->comm.mpiComm);
+        if (platform->comm.mpiRank == 0)
+          printf("--||WMCOST steps %d  wall points %lld  ranks %d\n"
+                 "--||WMCOST per step [s] (max over ranks): iter sample law infer apply %.5e %.5e %.5e %.5e %.5e\n",
+                 cost.n, nwg, platform->comm.mpiCommSize, glo[0], glo[1], glo[2], glo[3], glo[4]);
+      }
 
-      // monitor: wall-node means of the model u_tau, of the applied |tau_w|
-      // and of u_tau^R (input column at point 1), and max |u_tau - u_tau^R|
+      // Monitor: means of u_tau, |tau_w| and u_tau^R over the wall nodes, and max |u_tau - u_tau^R|
       if ((tstep / cfg.inferStride) % 10 == 0) {
         double sums[4] = {0, 0, 0, (double)nWall};
         double dmax = 0;
+        std::vector<dfloat> tmag(std::max(nWall, 1));
+        if (nWall > 0)
+          o_tauMag.copyTo(tmag.data(), nWall * sizeof(dfloat));
+        if (cfg.inferenceBackend == "reichardt")
+          inputsToHost();
         for (int n = 0; n < nWall; n++) {
-          const dlong v = wallToV[n];
           const dfloat utauR = inputData[static_cast<size_t>(n) * numInputs() + colUtauR];
-          sums[0] += utau[n];
-          sums[1] += std::sqrt(nrs->usrwrk[v] * nrs->usrwrk[v] +
-                               nrs->usrwrk[v + nrs->fieldOffset] * nrs->usrwrk[v + nrs->fieldOffset] +
-                               nrs->usrwrk[v + 2 * nrs->fieldOffset] * nrs->usrwrk[v + 2 * nrs->fieldOffset]);
+          const dfloat ut = utau.empty() ? utauR : utau[n];
+          sums[0] += ut;
+          sums[1] += tmag[n];
           sums[2] += utauR;
-          dmax = std::max(dmax, (double)std::abs(utau[n] - utauR));
+          dmax = std::max(dmax, (double)std::abs(ut - utauR));
         }
         MPI_Allreduce(MPI_IN_PLACE, sums, 4, MPI_DOUBLE, MPI_SUM, platform->comm.mpiComm);
         MPI_Allreduce(MPI_IN_PLACE, &dmax, 1, MPI_DOUBLE, MPI_MAX, platform->comm.mpiComm);
