@@ -1,0 +1,164 @@
+// Periodic hill WMLES: Vreman SGS model and the wallModelML plugin (Reichardt law or a trained network)
+#include <math.h>
+#include "udf.hpp"
+#include "plugins/tavg.hpp"
+#include "plugins/sgsModel.hpp"
+#include "plugins/wallModelML.hpp"
+
+static int nelx, nely, nelz;
+static dfloat statsStart = 0;
+static int statsInterval = 10000;
+
+// Averaged fields: u v w p uu vv ww uv uw vw pp nu_t tau_w.t1
+static const int Nfields = 13;
+static occa::memory o_work;
+static occa::memory o_vec;
+static occa::memory o_tw1;
+
+#ifdef __okl__
+#include "periodicHill.oudf"
+#endif
+
+// Hill height in units of h/28 (same function as bottomph in the .usr)
+static double bottomph(double xin, double xmin, double xmax)
+{
+  double xx = xin;
+  if (xin > 0.5 * xmax)
+    xx = xin - xmax;
+  const double x = std::abs(xx);
+  if (x >= xmin && x <= 9.0)
+    return std::min(28.0, 2.8e+01 + 6.775070969851e-03 * x * x - 2.124527775800e-03 * x * x * x);
+  if (x > 9.0 && x <= 14.0)
+    return 2.507355893131e+01 + 9.754803562315e-01 * x - 1.016116352781e-01 * x * x + 1.889794677828e-03 * x * x * x;
+  if (x > 14.0 && x <= 20.0)
+    return 2.579601052357e+01 + 8.206693007457e-01 * x - 9.055370274339e-02 * x * x + 1.626510569859e-03 * x * x * x;
+  if (x > 20.0 && x <= 30.0)
+    return 4.046435022819e+01 - 1.379581654948e+00 * x + 1.945884504128e-02 * x * x - 2.070318932190e-04 * x * x * x;
+  if (x > 30.0 && x <= 40.0)
+    return 1.792461334664e+01 + 8.743920332081e-01 * x - 5.567361123058e-02 * x * x + 6.277731764683e-04 * x * x * x;
+  if (x > 40.0 && x <= 54.0)
+    return std::max(0.0, 5.639011190988e+01 - 2.010520359035e+00 * x + 1.644919857549e-02 * x * x +
+                             2.674976141766e-05 * x * x * x);
+  return 0.0;
+}
+
+// Spanwise-averaged statistics: avg/rms/rm2 field files and profiles at x/h = 0, 0.05, 0.5, 1, ..., 8 in a csv file
+static void writeStatistics(nrs_t *nrs, dfloat time, const std::string &fname)
+{
+  auto mesh = nrs->meshV;
+  const auto np = (platform->comm.mpiRank == 0) ? nely * mesh->N : 0;
+  const std::vector<dfloat> xLocs = {0.0, 0.05, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+  const int nLocs = xLocs.size();
+  const dlong ntot = nLocs * np;
+  static pointInterpolation_t *interp = nullptr;
+  static std::vector<dfloat> xp, yp, zp;
+  static occa::memory o_prof;
+
+  if (!interp) {
+    const auto yMax = platform->linAlg->max(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm);
+    for (int j = 0; np > 0 && j < nLocs; j++) {
+      const dfloat yMin = bottomph(28.0 * xLocs[j], 0.0, 28.0 * 9.0) / 28.0;
+      for (int i = 0; i < np; i++) {
+        xp.push_back(xLocs[j]);
+        yp.push_back(yMin + (yMax - yMin) * i / (np - 1));
+        zp.push_back(0.0);
+      }
+    }
+    o_prof = platform->device.malloc(Nfields * std::max(ntot, (dlong)1) * sizeof(dfloat));
+    interp = new pointInterpolation_t(nrs);
+    interp->setPoints(ntot, xp.data(), yp.data(), zp.data());
+    interp->find();
+    if (platform->comm.mpiRank == 0) {
+      std::ofstream f(fname, std::ios::app);
+      f << "Points:0,Points:1,Points:2,AVVEL:0,AVVEL:1,AVVEL:2,AVPRE,AVVE2:0,AVVE2:1,AVVE2:2,"
+        << "AVVXY:0,AVVXY:1,AVVXY:2,AVPR2,AVMUE,AVGTW" << std::endl;
+      f << "#Nx=" << nLocs << std::endl << "#Ny=" << np << std::endl;
+    }
+  }
+
+  const auto fieldBytes = nrs->fieldOffset * sizeof(dfloat);
+  o_work.copyFrom(tavg::o_avg(), Nfields * fieldBytes);
+  postProcessing::planarAvg(nrs, "z", nelx, nely, nelz, Nfields, o_work);
+
+  // avg: <u> <p> <nu_t>; rms: <u_i u_i> <pp> <tau_w.t1>; rm2: <uv> <uw> <vw>
+  occa::memory o_null;
+  o_vec.copyFrom(o_work, 3 * fieldBytes);
+  auto o_p = o_work + 3 * fieldBytes;
+  auto o_nut = o_work + 11 * fieldBytes;
+  writeFld("avg", time, 1, true, true, &o_vec, &o_p, &o_nut, nrs->Nscalar);
+  o_vec.copyFrom(o_work + 4 * fieldBytes, 3 * fieldBytes);
+  auto o_pp = o_work + 10 * fieldBytes;
+  auto o_tw = o_work + 12 * fieldBytes;
+  writeFld("rms", time, 1, true, true, &o_vec, &o_pp, &o_tw, nrs->Nscalar);
+  o_vec.copyFrom(o_work + 7 * fieldBytes, 3 * fieldBytes);
+  writeFld("rm2", time, 1, true, true, &o_vec, &o_null, &o_null, nrs->Nscalar);
+
+  interp->eval(Nfields, nrs->fieldOffset, o_work, std::max(ntot, (dlong)1), o_prof);
+  if (platform->comm.mpiRank == 0) {
+    std::vector<dfloat> prof(Nfields * std::max(ntot, (dlong)1));
+    o_prof.copyTo(prof.data());
+    std::ofstream f(fname, std::ios::app);
+    f << "#time=" << time << std::endl;
+    for (dlong i = 0; i < ntot; i++) {
+      f << std::scientific << xp[i] << ", " << yp[i] << ", " << zp[i];
+      for (int k = 0; k < Nfields; k++)
+        f << ", " << prof[i + k * ntot];
+      f << std::endl;
+    }
+  }
+}
+
+void UDF_Setup0(MPI_Comm comm, setupAide &options)
+{
+  platform->par->extract("casedata", "number_elements_x", nelx);
+  platform->par->extract("casedata", "number_elements_y", nely);
+  platform->par->extract("casedata", "number_elements_z", nelz);
+  platform->par->extract("casedata", "statsstart", statsStart);
+  platform->par->extract("casedata", "statsinterval", statsInterval);
+}
+
+void UDF_Setup(nrs_t *nrs)
+{
+  sgsModel::setup(nrs);
+  wallModelML::setup(nrs);
+
+  const auto fieldBytes = nrs->fieldOffset * sizeof(dfloat);
+  o_work = platform->device.malloc(Nfields * fieldBytes);
+  o_vec = platform->device.malloc(nrs->NVfields * fieldBytes);
+  o_tw1 = platform->device.malloc(fieldBytes);
+  platform->linAlg->fill(nrs->fieldOffset, 0.0, o_tw1);
+
+  auto o_u = nrs->o_U.slice(0 * fieldBytes, fieldBytes);
+  auto o_v = nrs->o_U.slice(1 * fieldBytes, fieldBytes);
+  auto o_w = nrs->o_U.slice(2 * fieldBytes, fieldBytes);
+  auto o_p = nrs->o_P;
+  auto o_nut = sgsModel::o_nut();
+  tavg::setup(nrs,
+              {{o_u}, {o_v}, {o_w}, {o_p}, {o_u, o_u}, {o_v, o_v}, {o_w, o_w}, {o_u, o_v}, {o_u, o_w}, {o_v, o_w},
+               {o_p, o_p}, {o_nut}, {o_tw1}});
+}
+
+void UDF_ExecuteStep(nrs_t *nrs, dfloat time, int tstep)
+{
+  auto mesh = nrs->meshV;
+
+  // Statistics of the wall stress applied during this step (set at the end of the previous one)
+  static int statsSteps = 0;
+  if (time >= statsStart) {
+    tavg::run(time);
+    if (++statsSteps % statsInterval == 0 || nrs->lastStep) {
+      writeStatistics(nrs, time, "NekAvgData_2D.csv");
+      if (platform->comm.mpiRank == 0)
+        printf("statistics written: step %d time %g, averaged over %d steps\n", tstep, time, statsSteps);
+    }
+  }
+
+  const dfloat ubar = platform->linAlg->innerProd(mesh->Nlocal, nrs->o_U, mesh->o_LMM, platform->comm.mpiComm) /
+                      mesh->volume;
+  if (platform->comm.mpiRank == 0)
+    printf("monitor: step %d time %g volume-mean u %g\n", tstep, time, ubar);
+
+  // Wall model last, so that the inputs are the end-of-step field
+  wallModelML::executeStep(nrs, time, tstep);
+  o_tw1.copyFrom(wallModelML::o_wallShearT1(), nrs->fieldOffset * sizeof(dfloat));
+}

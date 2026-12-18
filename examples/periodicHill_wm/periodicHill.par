@@ -1,0 +1,52 @@
+# Periodic hill at Re_b = 10595: WMLES with the Reichardt law through the wallModelML plugin
+[GENERAL]
+polynomialOrder = 7
+#startFrom = "restart.fld"+UP+time=0
+stopAt = endTime
+endTime = 600
+
+dt = targetCFL=2.0 + max=2e-2 + initial=5e-3
+timeStepper = tombo2
+
+writeControl = simulationTime
+writeInterval = 100
+
+# Volume-mean velocity giving U_b = 1 at the crest (h = 1)
+constFlowRate = meanVelocity=0.72094661885 + direction=X
+
+[PRESSURE]
+residualTol = 1e-04
+
+[VELOCITY]
+boundaryTypeMap = shl
+viscosity = -10595
+density = 1.0
+residualTol = 1e-06
+
+# Scalar slot of the field files only (nu_t in avg, tau_w.t1 in rms); no scalar is solved
+[TEMPERATURE]
+boundaryTypeMap = none
+solver = none
+
+[CASEDATA]
+number_elements_x = 50
+number_elements_y = 10
+number_elements_z = 25
+# statistics start at this time (h/U_b) and are written every statsInterval steps
+statsStart = 100
+statsInterval = 10000
+
+[SGSMODEL]
+model = vreman
+vreman_cs = 0.1
+
+[WALLMODEL]
+wm_mode = infer
+wm_boundary_ids = 1
+wm_witness_dist = 0.1
+wm_num_offwall_points = 1
+wm_sample_field = instantaneous
+wm_project_normal = true
+wm_infer_stride = 1
+wm_inference_backend = reichardt
+wm_infer_dtype = float32
