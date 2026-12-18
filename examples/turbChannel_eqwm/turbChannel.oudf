@@ -1,12 +1,10 @@
-// Boundary conditions
-// =============================================================================
+// Wall model (shl walls): project the traction -tau_w from usrwrk slots 0..2 on the face tangents; unused with no-slip walls
 void velocityNeumannConditions(bcData *bc)
 {
-  const dfloat uTau = bc->usrwrk[bc->idM + 0 * bc->fieldOffset];
+  const dfloat trx = bc->usrwrk[bc->idM + 0 * bc->fieldOffset];
+  const dfloat try_ = bc->usrwrk[bc->idM + 1 * bc->fieldOffset];
+  const dfloat trz = bc->usrwrk[bc->idM + 2 * bc->fieldOffset];
 
-  const dfloat ut1x = bc->u * bc->t1x + bc->v * bc->t1y + bc->w * bc->t1z;
-  const dfloat ut2x = bc->u * bc->t2x + bc->v * bc->t2y + bc->w * bc->t2z;
-
-  bc->tr1 = - (ut1x/abs(ut1x+1e-6)) * uTau * uTau;
-  bc->tr2 = - 0.0;
+  bc->tr1 = trx * bc->t1x + try_ * bc->t1y + trz * bc->t1z;
+  bc->tr2 = trx * bc->t2x + try_ * bc->t2y + trz * bc->t2z;
 }
