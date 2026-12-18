@@ -1,8 +1,4 @@
-// Boundary conditions
-// =============================================================================
-// Wall model (shl walls): wallModelML writes the traction on the fluid,
-// -tau_w, as a vector in global axes to usrwrk slots 0..2; project it on
-// this face's tangents. Not used with no-slip walls (training).
+// Wall model (shl walls): project the traction -tau_w from usrwrk slots 0..2 on the face tangents; unused with no-slip walls
 void velocityNeumannConditions(bcData *bc)
 {
   const dfloat trx = bc->usrwrk[bc->idM + 0 * bc->fieldOffset];

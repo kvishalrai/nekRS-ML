@@ -6,9 +6,9 @@ c-----------------------------------------------------------------------
       return
       end
 c-----------------------------------------------------------------------
-      subroutine usrdat   ! This routine to modify element vertices
-      include 'SIZE'      ! _before_ mesh is generated, which 
-      include 'TOTAL'     ! guarantees GLL mapping of mesh.
+      subroutine usrdat   ! box -> [0,XLEN] x [-1,1] x [0,ZLEN], tanh stretching in y if BETAM > 0
+      include 'SIZE'
+      include 'TOTAL'
 
       real           XLEN, ZLEN, BETAM
       COMMON /CASED/ XLEN, ZLEN, BETAM
@@ -21,35 +21,33 @@ c-----------------------------------------------------------------------
       zmin = glmin(zc,n)
       zmax = glmax(zc,n)
 
-      xscale = XLEN/(xmax-xmin)
-      yscale = 1./(ymax-ymin)
-      zscale = ZLEN/(zmax-zmin)
-
       do i=1,n
-         xc(i,1) = xscale*xc(i,1)
-         yc(i,1) = yscale*yc(i,1)
-         yc(i,1) = tanh(BETAM*(2*yc(i,1)-1))/tanh(BETAM)
-         zc(i,1) = zscale*zc(i,1)
+         xc(i,1) = XLEN*(xc(i,1)-xmin)/(xmax-xmin)
+         y = 2.0*(yc(i,1)-ymin)/(ymax-ymin) - 1.0
+         if (BETAM .gt. 0.0) y = tanh(BETAM*y)/tanh(BETAM)
+         yc(i,1) = y
+         zc(i,1) = ZLEN*(zc(i,1)-zmin)/(zmax-zmin)
       enddo
 
       return
       end
 c-----------------------------------------------------------------------
-      subroutine usrdat2   ! This routine to modify mesh coordinates
+      subroutine usrdat2   ! walls (W or shl in the box file) get boundary ID 1
       include 'SIZE'
       include 'TOTAL'
 
       do iel=1,nelt
       do ifc=1,2*ndim
-         if (cbc(ifc,iel,1) .eq. 'W  ') boundaryID(ifc,iel) = 1 
-         cbc(ifc,iel,2) = cbc(ifc,iel,1) 
+         if (cbc(ifc,iel,1) .eq. 'W  ') boundaryID(ifc,iel) = 1
+         if (cbc(ifc,iel,1) .eq. 'shl') boundaryID(ifc,iel) = 1
+         cbc(ifc,iel,2) = cbc(ifc,iel,1)
       enddo
       enddo
 
       return
       end
 c-----------------------------------------------------------------------
-      subroutine usrdat0
+      subroutine usrdat0   ! pointers for UDF_Setup0
       include 'SIZE'
       include 'TOTAL'
 

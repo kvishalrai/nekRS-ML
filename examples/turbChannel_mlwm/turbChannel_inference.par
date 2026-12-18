@@ -1,18 +1,17 @@
+# WMLES of the channel at Re_tau = 950 (shl walls), wall shear stress from a trained network or the Reichardt law
 [GENERAL]
-#verbose = true
 polynomialOrder = 6
-#startFrom = "restart.fld"+UP+time=0
+#startFrom = "restart.fld"+time=0
 stopAt = endTime
 endTime = 1000
 
 dt = targetCFL=0.5 + max=2e-2 + initial=5e-3
 timeStepper = tombo2
 
-writeControl = simulationTime 
+writeControl = simulationTime
 writeInterval = 200
 
-#regularization = hpfrt + nModes=1 + scalingCoeff=5
-#constFlowRate = meanVelocity=1.0 + direction=X
+# No constFlowRate: the udf drives the flow with the mean pressure gradient of Re_tau = 950, as SOD2D
 
 [PRESSURE]
 residualTol = 1e-04
@@ -23,33 +22,33 @@ viscosity = 1/19000
 density = 1.0
 residualTol = 1e-06
 
-[CASEDATA]
-ReTau = 950
-xLength = 6.283185307 
-zLength = 3.141592653 
-betaY = 2.2
-number_elements_x = 16
-number_elements_y = 16
-number_elements_z = 16
-tAvgWriteInterval=20000
-stretchedY = 0
-
+# Scalar slot of the field files only; no scalar is solved
 [TEMPERATURE]
 boundaryTypeMap = none
 solver = none
+
+[CASEDATA]
+ReTau = 950
+xLength = 6.283185307
+zLength = 3.141592653
+betaY = 2.2
+stretchedY = 0
+number_elements_x = 16
+number_elements_y = 16
+number_elements_z = 16
+statsInterval = 20000
 
 [SGSMODEL]
 model = vreman
 vreman_cs = 0.1
 
-# wm_inference_backend = reichardt runs the BC path without the database
+# wm_inference_backend = reichardt runs without SmartSim
 [WALLMODEL]
 wm_mode = infer
 wm_boundary_ids = 1
 wm_witness_dist = 0.1
 wm_num_offwall_points = 1
 wm_sample_field = instantaneous
-period_walave = 1.0
 wm_project_normal = false
 wm_infer_stride = 1
 wm_inference_backend = smartredis

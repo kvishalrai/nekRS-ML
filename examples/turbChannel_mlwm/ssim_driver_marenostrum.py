@@ -21,16 +21,7 @@ def parseNodeList(fname):
     return nodelist, nNodes
 
 def parse_slurm_nodelist(nodelist: str) -> tuple:
-    """
-    Parses the SLURM_JOB_NODELIST string and returns a complete list of node names
-    along with the total number of nodes.
-
-    Args:
-        nodelist (str): SLURM_JOB_NODELIST string (e.g., "as02r3b[08,23],as02r4b01")
-
-    Returns:
-        tuple: (list of node names, total number of nodes)
-    """
+    """Expand SLURM_JOB_NODELIST (e.g. "as02r3b[08,23],as02r4b01") into (node names, number of nodes)."""
     nodes = []
 
     # Split by commas that are outside brackets
@@ -152,7 +143,6 @@ def launch_coDB(cfg, nodelist, nNodes):
     if (cfg.database.load_exp == False):
       exp.generate(colo_model, overwrite=True)
     exp.start(colo_model, block=block, summary=True)
-    #exp.summary(style="html")
     print("Done\n")
 
     # Setup and launch the training script
@@ -193,8 +183,6 @@ def launch_coDB(cfg, nodelist, nNodes):
                            env_vars={'SSDB' : SSDB})
         
         print("Launching training script ... ")
-        #model_settings = exp.create_run_settings(exe="echo", exe_args="Hello World")
-        #ml_model = exp.create_model(name="train", run_settings=model_settings)
         ml_model = exp.create_model("train", ml_settings)
         if len(cfg.train.copy_files)>0 or len(cfg.train.link_files)>0:
             ml_model.attach_generator_files(to_copy=list(cfg.train.copy_files), to_symlink=list(cfg.train.link_files))
@@ -392,13 +380,6 @@ def launch_diDB(cfg, nodelist, nNodes):
       runArgs = {}
     kwargs = {
     }
-    #kwargs = {
-    #    'maxclients': 100000,
-    #    'threads_per_queue': 4, # set to 4 for improved performance
-    #    'inter_op_parallelism': 1,
-    #    'intra_op_parallelism': cfg.run_args.cores_pn,
-    #    'cluster-node-timeout': 30000,
-    #    }
     if (cfg.database.backend == "keydb"):
         kwargs['server_threads'] = 2 # keydb only
     if (cfg.database.launcher=='local'): run_command = 'mpirun'
@@ -416,7 +397,6 @@ def launch_diDB(cfg, nodelist, nNodes):
                              single_cmd=True,
                              **kwargs
                             )
-    #exp.generate(db)
     print("\nStarting database ...")
     exp.start(db, block=True)
     print("Done\n")
@@ -529,8 +509,6 @@ def main(cfg: DictConfig):
     # Get nodes of this allocation (job)
     nodelist = nNodes = None
     if (cfg.database.launcher=='pals'):
-        #hostfile = os.getenv('PBS_NODEFILE')
-        #nodelist, nNodes = parseNodeList(hostfile)
         hostfile = os.getenv('SLURM_JOB_NODELIST')
         nodelist = hostfile
         nNodes   = 1

@@ -1,18 +1,16 @@
+# Training data: resolved LES of the channel at Re_tau = 950 (no-slip walls), witness samples in the SOD2D layout
 [GENERAL]
-#verbose = true
 polynomialOrder = 6
 #startFrom = "restart.fld"+time=0
-startFrom = "base.fld"
 stopAt = endTime
 endTime = 400
 
 dt = targetCFL=0.5 + max=2e-2 + initial=5e-3
 timeStepper = tombo2
 
-writeControl = simulationTime 
-writeInterval = 10
+writeControl = simulationTime
+writeInterval = 50
 
-#regularization = hpfrt + nModes=1 + scalingCoeff=5
 constFlowRate = meanVelocity=1.0 + direction=X
 
 [PRESSURE]
@@ -24,33 +22,33 @@ viscosity = 1/19000
 density = 1.0
 residualTol = 1e-06
 
-[CASEDATA]
-ReTau = 950
-xLength = 6.283185307 
-zLength = 3.141592653 
-betaY = 2.2
-tWallAvg = 10.0
-number_elements_x = 36
-number_elements_y = 16
-number_elements_z = 18
-tAvgWriteInterval=5000
-stretchedY = 1
-
+# Scalar slot of the field files only; no scalar is solved
 [TEMPERATURE]
 boundaryTypeMap = none
 solver = none
+
+[CASEDATA]
+ReTau = 950
+xLength = 6.283185307
+zLength = 3.141592653
+betaY = 2.2
+stretchedY = 1
+number_elements_x = 36
+number_elements_y = 16
+number_elements_z = 18
+statsInterval = 5000
 
 [SGSMODEL]
 model = vreman
 vreman_cs = 0.1
 
-# Witness training data, same layout as SOD2D (src/plugins/wallModelML.hpp)
 [WALLMODEL]
 wm_mode = train
 wm_boundary_ids = 1
 wm_witness_dist = 0.1
 wm_num_offwall_points = 1
 wm_sample_field = instantaneous
-period_walave = 1.0
 wm_project_normal = false
 wm_leapwitsave = 10
+wm_smartredis_transfer = true
+wm_witness_save = false

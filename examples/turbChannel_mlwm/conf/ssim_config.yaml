@@ -4,10 +4,9 @@ database:
     backend: "redis" # redis,keydb - launch Redis of KeyDB database
     deployment: "colocated" # colocated,clustered - deployment of database
     port: 6780
-    network_interface: "uds" # lo,hsn0,uds - network used for data transfer
-    # On Polaris: lo hsn0 for clustered, lo and uds for co-located
+    network_interface: "uds" # lo,hsn0,uds - network used for data transfer (uds or lo for co-located)
     exp_name: "nekRS-ML" # string
-    launcher: "slurm" # pbs, cobalt - job scheduler
+    launcher: "slurm" # slurm, pals, local - job scheduler
     load_exp: False # True,False - determine to use old experiment
 
 # Run config
@@ -24,10 +23,7 @@ run_args:
     dbprocs_pn: 4 # integer - number of threads for database
     sim_cpu_bind: "numa" # none, core, list, numa - CPU binding for simulation
     ml_cpu_bind: "numa" # none, core, list, numa - CPU binding for ML training
-    db_cpu_bind: [4,5,6,7] # ID of CPU logical devices on which to pin the Orchestrator
-                        # empty list - [0,1,2,...,dbprocs_pn-1]
-                        # None - disable pinning
-                        # list of ints - pinning to the specified CPU ID
+    db_cpu_bind: [4,5,6,7] # CPU IDs for the database; [] = 0..dbprocs_pn-1, None = no pinning
 
 # Simulation config
 sim:

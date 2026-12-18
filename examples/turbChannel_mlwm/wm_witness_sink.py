@@ -1,24 +1,5 @@
 #!/usr/bin/env python3
-"""Witness sink: collect wall-model training samples from the SmartSim
-database and write them to wm_witness.h5 with the SOD2D schema, so
-trainer_wall_model_offline.py and the SOD2D analysis scripts read NekRS
-data unchanged.
-
-Runs as the "train" component of the SmartSim driver (1 process), next to
-nekRS with [WALLMODEL] wm_mode = train. Protocol (src/plugins/smartRedis.hpp):
-  wm_meta, tensorInfo.<rank>, wm_static.<rank>   once, at setup
-  x.<rank>.<step> then wm_sample.<i> = [step, time]  per sample
-  wm_done = [n_samples]                           at the end of the run
-The sink reads the samples in order, appends them, deletes them from the
-database, and stops the simulation through check-run once --max-samples
-are written.
-
-HDF5 layout (as SOD2D wm_witness.h5): input_XX/output_XX (npts, nt), time
-(nt), istep (nt), nu (1), y_s (npts, K), wall_xyz/wall_normal/wall_tangent1/
-wall_tangent2 (npts, 3), nwit_per_wall (1) = K, sample_instantaneous (1),
-nwitPar/nwitOffset (nranks). Points are ordered by rank, then by local wall
-node. File attributes record the producer and the data contract.
-"""
+"""Witness sink: write wall-model samples from the SmartSim database to wm_witness.h5 in the SOD2D layout."""
 import argparse
 import os
 import sys

@@ -1,15 +1,73 @@
-# LES of a turbulent channel flow.
+# Turbulent channel: training data and WMLES with a data-driven wall model
 
-HiOCFD5 Testcase: WS2 / Resolution Fine (ID:MS1)
-LES of a turbulent channel flow with Re_tau=550
+Channel flow at Re_tau = 950 (half-height delta = 1, nu = 1/19000) with the
+Vreman SGS model (`[SGSMODEL]`) and the `wallModelML` plugin (`[WALLMODEL]`).
+One `.udf`/`.oudf`/`.usr` serves both steps; the `.par`, `.box` and `.re2`
+of each step are copied to `turbChannel.*` by its run script.
 
-Reference: 
-[1] https://how5.cenaero.be/content/ws2-les-plane-channel-ret550 
+| Step | Files | Walls | Mesh |
+|---|---|---|---|
+| Training data | `turbChannel_train.*` | no-slip (resolved LES) | 36 x 16 x 18, p = 6, tanh-stretched in y |
+| WMLES | `turbChannel_inference.*` | `shl` with the model traction | 16^3, p = 6, uniform |
 
-[2] Myoungkyu Lee and Robert D. Moser,  
-Direct numerical simulation of turbulent channel flow up to 
-Re_tau = 5200, 2015, Journal of Fluid Mechanics, vol. 774, 
-pp. 395-415
+The training run drives the flow at constant flow rate; the WMLES at the
+mean pressure gradient of Re_tau = 950, as SOD2D. Without `startFrom`, the
+run starts from a Reichardt profile with a small perturbation.
+
+## Training data
+
+```
+BACKEND=CUDA NSIM=4 SINK_ARGS="--max-samples 2000" ./run_train_colocated.sh
+```
+
+nekRS sends a sample every `wm_leapwitsave` steps to the co-located
+SmartSim database; `wm_witness_sink.py` writes them to `wm_witness.h5` in
+the SOD2D layout and stops the run after `--max-samples` samples. Without
+SmartSim, set `wm_smartredis_transfer = false` and `wm_witness_save = true`
+(nekRS built with `-DENABLE_HDF5=ON`) and run nekRS directly.
+
+Database protocol (`src/plugins/smartRedis.cpp`): `wm_meta`,
+`tensorInfo.<rank>` and `wm_static.<rank>` once at set-up; per sample
+`x.<rank>.<step>`, then `wm_sample.<i>` = [step, time]; `wm_done` =
+[n_samples] at the end. The sink deletes each sample after writing it.
+
+`wm_witness.h5` (as SOD2D): `input_XX`/`output_XX` (npts, nt), `time` and
+`istep` (nt), `nu`, `y_s` (npts, K), `wall_xyz`, `wall_normal`,
+`wall_tangent1`, `wall_tangent2` (npts, 3), `nwit_per_wall` = K,
+`sample_instantaneous`, `nwitPar`/`nwitOffset` (nranks). Points are ordered
+by rank, then by local wall node.
+
+## Training and export
+
+Train with the SOD2D trainer (`trainer_wall_model_offline.py`), which reads
+`wm_witness.h5` directly. The exported network carries the `nu` and `y_s`
+of its training data as constants. To run it in a case with another `nu`
+or `y_s`, re-export it without retraining:
+
+```
+MPI4PY_RC_INITIALIZE=false python export_wall_model.py --trainer <dir of trainer_wall_model_offline.py> \
+    --model <dir>/<name> --nu 5.2631579e-5 --ys 0.1 --out model_jit.pt
+```
+
+Use the torch version of the RedisAI backend that will load the model
+(torch 2.3.1 in the MN5 `smartsim-nvhpc` environment).
+
+## WMLES
+
+```
+BACKEND=CUDA NSIM=4 MODEL=model_jit.pt ./run_inference_colocated.sh
+```
+
+The network runs in the co-located RedisAI, one copy per GPU. With
+`wm_inference_backend = reichardt` in `turbChannel_inference.par`, the same
+case runs with the Reichardt law and without SmartSim
+(`mpirun -n 4 nekrs --setup turbChannel.par` after copying the inference
+files to `turbChannel.*`).
+
+Statistics: `NekAvgData_1D.csv` holds the x-z averages over windows of
+`statsInterval` steps (columns `<u_i>`, `<p>`, `<u_i u_j>`, `<pp>`, `<nu_t>`).
+The log prints `monitor:` lines (bulk velocity, resolved u_tau) and the
+wall-model monitor (mean u_tau and |tau_w| applied).
 
 ## ML wall model (`src/plugins/wallModelML`)
 

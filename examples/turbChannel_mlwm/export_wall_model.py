@@ -1,25 +1,5 @@
 #!/usr/bin/env python3
-"""Re-export a wall model trained by trainer_wall_model_offline.py (SOD2D or
-NekRS data) for another case: same network, the case's nu and y_s.
-
-The exported model (raw wall-model inputs -> u_tau) carries the training
-file's nu and y_s as constants of its derived features (e.g. Strategy I:
-Re_s = |u_t| y_s/nu, u_tau = pred nu/y_s). The network works in wall units,
-so moving it to a case with another nu (SOD2D channel nu = 5.357e-5, NekRS
-turbChannel 1/19000) means re-exporting with that nu, not retraining.
-
-Steps: rebuild the trainer's WallModelExport from <name>_params.json and the
-weights in <name>.pt; check it reproduces the original <name>_jit.pt with the
-training constants; re-trace with the target constants (from --witness, a
-wm_witness.h5 of the target case, or --nu/--ys) in float32 as SOD2D. Run with
-the torch of the RedisAI backend that will load the model (smartsim-nvhpc:
-torch 2.3.1); a TorchScript file from a newer torch may not load there.
-
-  MPI4PY_RC_INITIALIZE=false python export_wall_model.py \\
-      --trainer <dir with trainer_wall_model_offline.py> \\
-      --model <dir>/model_strategyI_inst --witness <nekRS case>/wm_witness.h5 \\
-      --out model_strategyI_inst_nekrs_jit.pt
-"""
+"""Re-export a wall model of trainer_wall_model_offline.py with the nu and y_s of another case (see README)."""
 import argparse
 import json
 import sys
