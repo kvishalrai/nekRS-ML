@@ -74,7 +74,7 @@ static void writeProfiles(double time)
 
   static std::vector<dfloat> xp, yp, zp;
   static int nProf = 0;
-  static std::unique_ptr<pointInterpolation_t> interp;
+  static pointInterpolation_t *interp = nullptr; // never deleted, see wallModel.hpp
   const int nWallPts = 200;
   if (!interp) {
     const std::vector<double> xLocs = {0.0, 0.05, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
@@ -96,7 +96,7 @@ static void writeProfiles(double time)
         zp.push_back(0.0);
       }
     }
-    interp = std::make_unique<pointInterpolation_t>(mesh, platform->comm.mpiComm());
+    interp = new pointInterpolation_t(mesh, platform->comm.mpiComm());
     interp->setPoints(xp, yp, zp);
     interp->find();
   }

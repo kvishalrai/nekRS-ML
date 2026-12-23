@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -44,7 +43,8 @@ inline int nWall = 0;   // wall nodes on this rank
 inline dlong nAlloc = 1; // max(nWall, 1), stride of the sampled velocity
 inline dfloat nu = 0, rho = 1;
 
-inline std::unique_ptr<pointInterpolation_t> interp;
+// never deleted: findpts must not be freed after MPI_Finalize
+inline pointInterpolation_t *interp = nullptr;
 inline occa::kernel reichardtKernel;
 
 inline occa::memory o_wallN, o_wallT1; // nWall x 3
@@ -126,7 +126,7 @@ inline void setupWall()
   mesh->o_sgeo.copyTo(sgeo.data());
   auto [x, y, z] = mesh->xyzHost();
 
-  std::vector<dlong> wallToV;
+  std::vector<dlong> wallToV, wallElem;
   std::vector<dfloat> wallN, wallT1, xs, ys, zs;
   for (dlong e = 0; e < mesh->Nelements; e++) {
     for (int f = 0; f < mesh->Nfaces; f++) {
@@ -144,10 +144,21 @@ inline void setupWall()
         for (int d = 0; d < 3; d++) {
           n[d] /= nm;
         }
+        // drop round-off components; in FP32 they push points on periodic faces out of the mesh
+        for (int d = 0; d < 3; d++) {
+          if (std::abs(n[d]) < 1e-5) {
+            n[d] = 0;
+          }
+        }
+        const dfloat nm2 = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        for (int d = 0; d < 3; d++) {
+          n[d] /= nm2;
+        }
         dfloat t1[3];
         wallTangent(n, t1);
 
         wallToV.push_back(idM);
+        wallElem.push_back(e);
         for (int d = 0; d < 3; d++) {
           wallN.push_back(n[d]);
           wallT1.push_back(t1[d]);
@@ -160,10 +171,6 @@ inline void setupWall()
   }
   nWall = wallToV.size();
   nAlloc = std::max(nWall, 1);
-
-  interp = std::make_unique<pointInterpolation_t>(mesh, platform->comm.mpiComm());
-  interp->setPoints(xs, ys, zs);
-  interp->find(pointInterpolation_t::VerbosityLevel::None);
 
   auto toDevice = [](const std::vector<dfloat> &h, size_t n) {
     auto o = platform->device.malloc<dfloat>(n);
@@ -182,23 +189,60 @@ inline void setupWall()
   o_utau = platform->device.malloc<dfloat>(nAlloc);
   o_tauMag = platform->device.malloc<dfloat>(nAlloc);
 
-  // interpolate the coordinates back: a point findpts missed shows up here
+  // locate the points and interpolate the coordinates back; returns the points that came out wrong
   auto o_xyz = platform->device.malloc<dfloat>(3 * nrs->fieldOffset);
   o_xyz.copyFrom(mesh->o_x, mesh->Nlocal, 0 * nrs->fieldOffset);
   o_xyz.copyFrom(mesh->o_y, mesh->Nlocal, 1 * nrs->fieldOffset);
   o_xyz.copyFrom(mesh->o_z, mesh->Nlocal, 2 * nrs->fieldOffset);
-  interp->eval(3, nrs->fieldOffset, o_xyz, nAlloc, o_witU);
-  std::vector<dfloat> xyz(3 * nAlloc);
-  o_witU.copyTo(xyz.data());
-  dfloat err = 0;
-  for (int p = 0; p < nWall; p++) {
-    err = std::max(err, std::abs(xyz[0 * nAlloc + p] - xs[p]));
-    err = std::max(err, std::abs(xyz[1 * nAlloc + p] - ys[p]));
-    err = std::max(err, std::abs(xyz[2 * nAlloc + p] - zs[p]));
+  auto locate = [&]() {
+    delete interp;
+    interp = new pointInterpolation_t(mesh, platform->comm.mpiComm());
+    interp->setPoints(xs, ys, zs);
+    interp->find(pointInterpolation_t::VerbosityLevel::None);
+    interp->eval(3, nrs->fieldOffset, o_xyz, nAlloc, o_witU);
+    std::vector<dfloat> xyz(3 * nAlloc);
+    o_witU.copyTo(xyz.data());
+    std::vector<int> bad;
+    const dfloat tol = 1e-4 * cfg.witnessDist;
+    for (int p = 0; p < nWall; p++) {
+      // written so that NaN counts as bad
+      const bool ok = std::abs(xyz[0 * nAlloc + p] - xs[p]) < tol && std::abs(xyz[1 * nAlloc + p] - ys[p]) < tol &&
+                      std::abs(xyz[2 * nAlloc + p] - zs[p]) < tol;
+      if (!ok) {
+        bad.push_back(p);
+      }
+    }
+    return bad;
+  };
+
+  auto bad = locate();
+  long long nBad = bad.size();
+  MPI_Allreduce(MPI_IN_PLACE, &nBad, 1, MPI_LONG_LONG, MPI_SUM, platform->comm.mpiComm());
+  if (nBad) {
+    // FP32 findpts can return NaN for points on element edges; move these
+    // a little towards the centre of their wall element and try again
+    for (auto p : bad) {
+      const dlong e = wallElem[p];
+      dfloat c[3] = {0, 0, 0};
+      for (int i = 0; i < mesh->Np; i++) {
+        c[0] += x[e * mesh->Np + i] / mesh->Np;
+        c[1] += y[e * mesh->Np + i] / mesh->Np;
+        c[2] += z[e * mesh->Np + i] / mesh->Np;
+      }
+      xs[p] += 1e-4 * (c[0] - xs[p]);
+      ys[p] += 1e-4 * (c[1] - ys[p]);
+      zs[p] += 1e-4 * (c[2] - zs[p]);
+    }
+    bad = locate();
+    long long nLeft = bad.size();
+    MPI_Allreduce(MPI_IN_PLACE, &nLeft, 1, MPI_LONG_LONG, MPI_SUM, platform->comm.mpiComm());
+    if (platform->comm.mpiRank() == 0) {
+      printf("wallModel: %lld sampling points moved off element edges, %lld still not found\n", nBad, nLeft);
+    }
+    nBad = nLeft;
   }
-  MPI_Allreduce(MPI_IN_PLACE, &err, 1, MPI_DFLOAT, MPI_MAX, platform->comm.mpiComm());
-  nekrsCheck(err > 1e-4 * cfg.witnessDist, platform->comm.mpiComm(), EXIT_FAILURE,
-             "wallModel: sampling points not found in the mesh (max error %g)\n", err);
+  nekrsCheck(nBad > 0, platform->comm.mpiComm(), EXIT_FAILURE,
+             "wallModel: %lld sampling points not found in the mesh\n", nBad);
 }
 
 inline double now()

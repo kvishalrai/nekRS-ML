@@ -33,7 +33,7 @@ static void writeProfiles(double time)
   planarAvg(mesh, "xz", nelx, nely, nelz, Nfields, nrs->fieldOffset, o_work);
 
   static std::vector<dfloat> xp, yp, zp;
-  static std::unique_ptr<pointInterpolation_t> interp;
+  static pointInterpolation_t *interp = nullptr; // never deleted, see wallModel.hpp
   if (!interp) {
     const int np = (platform->comm.mpiRank() == 0) ? nely * mesh->N + 1 : 0;
     const auto yMin = platform->linAlg->min(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
@@ -44,7 +44,7 @@ static void writeProfiles(double time)
       yp.push_back(betaY > 0 ? tanh(betaY * (2 * s - 1)) / tanh(betaY) : yMin + s * (yMax - yMin));
       zp.push_back(0.0);
     }
-    interp = std::make_unique<pointInterpolation_t>(mesh, platform->comm.mpiComm());
+    interp = new pointInterpolation_t(mesh, platform->comm.mpiComm());
     interp->setPoints(xp, yp, zp);
     interp->find();
     if (platform->comm.mpiRank() == 0) {
