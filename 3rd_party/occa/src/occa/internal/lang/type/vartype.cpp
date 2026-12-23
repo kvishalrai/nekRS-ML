@@ -390,6 +390,10 @@ namespace occa {
       if (!has(typedef_)) {
         return false;
       }
+      // the typedef qualifier alone doesn't make type a typedef_t
+      if (!type || !(type->type() & typeType::typedef_)) {
+        return false;
+      }
 
       typedef_t &typedefType = *((typedef_t*) type);
       return (
