@@ -1,0 +1,72 @@
+// Reichardt law at the sampling point, one thread per wall node.
+// u_tau from Newton iterations (same as SOD2D reichardt_utau), then
+// tau_w = rho u_tau^2 u_t/|u_t| (linear law below y+ = 5). The traction
+// on the fluid, -tau_w, goes to usrwrk 0..2 at the wall node.
+@kernel void wallModelReichardt(const dlong nWall,
+                                const dlong nAlloc,
+                                const dlong offset,
+                                const dfloat nu,
+                                const dfloat rho,
+                                const dfloat y,
+                                @ restrict const dfloat *witU,
+                                @ restrict const dfloat *wallN,
+                                @ restrict const dfloat *wallT1,
+                                @ restrict const dlong *wallToV,
+                                @ restrict dfloat *utauOut,
+                                @ restrict dfloat *tauMag,
+                                @ restrict dfloat *tauT1,
+                                @ restrict dfloat *usrwrk)
+{
+  for (dlong n = 0; n < nWall; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < nWall) {
+      // wall-parallel velocity at the sampling point
+      const dfloat n0 = wallN[3 * n + 0], n1 = wallN[3 * n + 1], n2 = wallN[3 * n + 2];
+      const dfloat u0 = witU[0 * nAlloc + n], u1 = witU[1 * nAlloc + n], u2 = witU[2 * nAlloc + n];
+      const dfloat un = u0 * n0 + u1 * n1 + u2 * n2;
+      const dfloat t0 = u0 - un * n0, t1 = u1 - un * n1, t2 = u2 - un * n2;
+      const dfloat U = sqrt(t0 * t0 + t1 * t1 + t2 * t2);
+
+      dfloat utau = 0;
+      if (y > 0 && U > 1.0e-10) {
+        utau = sqrt(U * nu / y);
+        if (utau * y / nu > 5.0) {
+          const dfloat vkinv = 1.0 / 0.41;
+          const dfloat onovu = 1.0 / U;
+          const dfloat xmuit = y / nu;
+          const dfloat oneoe = 1.0 / 11.0;
+          dfloat parco = 1.0;
+          int itera = 0;
+          while (parco >= 1.0e-6 && itera < 100) {
+            itera++;
+            utau = (utau > 0) ? utau : 0;
+            const dfloat yplus = utau * xmuit;
+            const dfloat ypele = yplus * oneoe;
+            const dfloat ypel2 = (ypele < 20) ? ypele : 20;
+            const dfloat expye = exp(-ypel2);
+            const dfloat yplu2 = (yplus < 70) ? yplus : 70;
+            const dfloat expyt = exp(-yplu2 * 0.33);
+            const dfloat firsl = vkinv * log(1.0 + 0.4 * yplus);
+            const dfloat fdvfr = utau * (firsl + 7.8 * (1.0 - expye - ypele * expyt)) - U;
+            const dfloat diffd = firsl + vkinv * 0.4 * yplus / (1.0 + 0.4 * yplus) +
+                                 7.8 * (1.0 - expye * (1.0 - ypele) - ypele * expyt * (2.0 - yplus * 0.33));
+            const dfloat devfr = -fdvfr / diffd;
+            parco = fabs(devfr * onovu);
+            utau = utau + devfr;
+          }
+        }
+      }
+
+      dfloat tmag = 0;
+      if (U > 1.0e-10) {
+        tmag = (y * utau / nu < 5.0) ? rho * nu / y : rho * utau * utau / U;
+      }
+      const dlong v = wallToV[n];
+      usrwrk[v + 0 * offset] = -tmag * t0;
+      usrwrk[v + 1 * offset] = -tmag * t1;
+      usrwrk[v + 2 * offset] = -tmag * t2;
+      utauOut[n] = utau;
+      tauMag[n] = tmag * U;
+      tauT1[v] = tmag * (t0 * wallT1[3 * n + 0] + t1 * wallT1[3 * n + 1] + t2 * wallT1[3 * n + 2]);
+    }
+  }
+}
