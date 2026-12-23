@@ -1,0 +1,41 @@
+userSections = CASEDATA, WALLMODEL
+
+[GENERAL]
+polynomialOrder = 6
+startFrom = "base.fld"+time=0
+stopAt = endTime
+endTime = 200
+
+dt = targetCFL=0.5 + max=2e-2 + initial=5e-3
+timeStepper = tombo2
+
+checkpointControl = simulationTime
+checkpointInterval = 50
+
+regularization = hpfrt + nModes=1 + scalingCoeff=5
+constFlowRate = meanVelocity=1.0 + direction=X
+
+[FLUID PRESSURE]
+residualTol = 1e-04
+
+[FLUID VELOCITY]
+# walls: no penetration, traction from the wall model
+boundaryTypeMap = zeroDirichletN/udfNeumann
+viscosity = 1/19000
+rho = 1.0
+residualTol = 1e-06
+
+[CASEDATA]
+xLength = 6.283185307
+zLength = 3.141592653
+betaY = 0
+number_elements_x = 16
+number_elements_y = 16
+number_elements_z = 16
+statsInterval = 5000
+
+[WALLMODEL]
+wm_boundary_ids = 1
+wm_witness_dist = 0.1
+wm_sample_field = walave
+period_walave = 10.0

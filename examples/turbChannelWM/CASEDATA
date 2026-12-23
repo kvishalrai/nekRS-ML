@@ -1,0 +1,2 @@
+      real xlen, zlen, betam
+      common /casevars/ xlen, zlen, betam

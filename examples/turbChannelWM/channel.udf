@@ -1,0 +1,145 @@
+// Channel at Re_tau = 950, WMLES with the Reichardt wall model
+#include "tavg.hpp"
+#include "wallModel.hpp"
+
+static dfloat xLength, zLength, betaY;
+static int nelx, nely, nelz;
+static int statsInterval = 5000;
+static std::unique_ptr<tavg> avg;
+
+#ifdef __okl__
+
+// traction from the wall model (usrwrk 0..2), on the face tangents
+void udfNeumann(bcData *bc)
+{
+  const dfloat tx = bc->usrwrk[bc->idxVol + 0 * bc->fieldOffset];
+  const dfloat ty = bc->usrwrk[bc->idxVol + 1 * bc->fieldOffset];
+  const dfloat tz = bc->usrwrk[bc->idxVol + 2 * bc->fieldOffset];
+  bc->tr1 = tx * bc->t1x + ty * bc->t1y + tz * bc->t1z;
+  bc->tr2 = tx * bc->t2x + ty * bc->t2y + tz * bc->t2z;
+}
+
+#endif
+
+// x-z averages of <u_i>, <p>, <u_i u_j>, <pp> at the y of the GLL points, appended to a csv
+static void writeProfiles(double time)
+{
+  const std::string fname = "NekAvgData_1D.csv";
+  auto mesh = nrs->meshV;
+  const int Nfields = 11;
+
+  poolDeviceMemory<dfloat> o_work(Nfields * nrs->fieldOffset);
+  o_work.copyFrom(avg->o_data(), Nfields * nrs->fieldOffset);
+  planarAvg(mesh, "xz", nelx, nely, nelz, Nfields, nrs->fieldOffset, o_work);
+
+  static std::vector<dfloat> xp, yp, zp;
+  static std::unique_ptr<pointInterpolation_t> interp;
+  if (!interp) {
+    const int np = (platform->comm.mpiRank() == 0) ? nely * mesh->N + 1 : 0;
+    const auto yMin = platform->linAlg->min(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
+    const auto yMax = platform->linAlg->max(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
+    for (int i = 0; i < np; i++) {
+      const dfloat s = static_cast<dfloat>(i) / (np - 1);
+      xp.push_back(0.0);
+      yp.push_back(betaY > 0 ? tanh(betaY * (2 * s - 1)) / tanh(betaY) : yMin + s * (yMax - yMin));
+      zp.push_back(0.0);
+    }
+    interp = std::make_unique<pointInterpolation_t>(mesh, platform->comm.mpiComm());
+    interp->setPoints(xp, yp, zp);
+    interp->find();
+    if (platform->comm.mpiRank() == 0) {
+      std::ofstream f(fname, std::ios::app);
+      f << "Points:0,Points:1,Points:2,AVVEL:0,AVVEL:1,AVVEL:2,AVPRE,AVVE2:0,AVVE2:1,AVVE2:2,"
+        << "AVVXY:0,AVVXY:1,AVVXY:2,AVPR2" << std::endl;
+    }
+  }
+
+  const dlong np = yp.size();
+  poolDeviceMemory<dfloat> o_prof(Nfields * std::max(np, dlong(1)));
+  interp->eval(Nfields, nrs->fieldOffset, o_work, std::max(np, dlong(1)), o_prof);
+
+  if (platform->comm.mpiRank() == 0) {
+    std::vector<dfloat> prof(o_prof.size());
+    o_prof.copyTo(prof);
+    std::ofstream f(fname, std::ios::app);
+    f << "#time=" << time << std::endl;
+    for (int i = 0; i < np; i++) {
+      f << std::scientific << xp[i] << ", " << yp[i] << ", " << zp[i];
+      for (int k = 0; k < Nfields; k++) {
+        f << ", " << prof[i + k * np];
+      }
+      f << std::endl;
+    }
+  }
+}
+
+void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
+{
+  wallModel::registerKernels(kernelInfo);
+}
+
+void UDF_Setup0(MPI_Comm comm, setupAide &options)
+{
+  platform->par->extract("casedata", "xlength", xLength);
+  platform->par->extract("casedata", "zlength", zLength);
+  platform->par->extract("casedata", "betay", betaY);
+  platform->par->extract("casedata", "number_elements_x", nelx);
+  platform->par->extract("casedata", "number_elements_y", nely);
+  platform->par->extract("casedata", "number_elements_z", nelz);
+  platform->par->extract("casedata", "statsinterval", statsInterval);
+
+  if (platform->options.compareArgs("BUILD ONLY", "FALSE")) {
+    *nek::ptr<double>("xlen") = xLength;
+    *nek::ptr<double>("zlen") = zLength;
+    *nek::ptr<double>("betam") = betaY;
+  }
+}
+
+void UDF_Setup()
+{
+  const auto fo = nrs->fieldOffset;
+  deviceMemory<dfloat> o_u(nrs->fluid->o_U.slice(0 * fo, fo));
+  deviceMemory<dfloat> o_v(nrs->fluid->o_U.slice(1 * fo, fo));
+  deviceMemory<dfloat> o_w(nrs->fluid->o_U.slice(2 * fo, fo));
+  deviceMemory<dfloat> o_p(nrs->fluid->o_P);
+
+  std::vector<tavg::field> fields;
+  fields.push_back({"u", std::vector{o_u}});
+  fields.push_back({"v", std::vector{o_v}});
+  fields.push_back({"w", std::vector{o_w}});
+  fields.push_back({"p", std::vector{o_p}});
+  fields.push_back({"uu", std::vector{o_u, o_u}});
+  fields.push_back({"vv", std::vector{o_v, o_v}});
+  fields.push_back({"ww", std::vector{o_w, o_w}});
+  fields.push_back({"uv", std::vector{o_u, o_v}});
+  fields.push_back({"uw", std::vector{o_u, o_w}});
+  fields.push_back({"vw", std::vector{o_v, o_w}});
+  fields.push_back({"pp", std::vector{o_p, o_p}});
+  avg = std::make_unique<tavg>(fo, fields);
+
+  wallModel::setup();
+}
+
+void UDF_ExecuteStep(double time, int tstep)
+{
+  auto mesh = nrs->meshV;
+
+  // statistics over windows of statsInterval steps
+  avg->run(time);
+  if (tstep > 0 && tstep % statsInterval == 0) {
+    writeProfiles(time);
+    avg->reset();
+    if (platform->comm.mpiRank() == 0) {
+      printf("profiles written at step %d, averages reset\n", tstep);
+    }
+  }
+
+  const auto ubar = platform->linAlg->innerProd(mesh->Nlocal, nrs->fluid->o_U, mesh->o_LMM,
+                                                platform->comm.mpiComm()) / mesh->volume;
+  if (platform->comm.mpiRank() == 0 && tstep % 10 == 0) {
+    printf("monitor: step %d time %g u_b %g\n", tstep, time, ubar);
+  }
+
+  // last, so the model samples the end-of-step field
+  wallModel::update(time, tstep);
+}

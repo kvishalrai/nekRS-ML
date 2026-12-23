@@ -1,0 +1,45 @@
+userSections = CASEDATA, WALLMODEL, SGSMODEL
+
+[GENERAL]
+polynomialOrder = 7
+stopAt = endTime
+endTime = 600
+
+dt = targetCFL=2.0 + max=2e-2 + initial=5e-3
+timeStepper = tombo2
+
+checkpointControl = simulationTime
+checkpointInterval = 100
+
+# volume-mean velocity that gives U_b = 1 at the crest (h = 1)
+constFlowRate = meanVelocity=0.72094661885 + direction=X
+
+[PROBLEMTYPE]
+equation = navierStokes+variableViscosity
+
+[FLUID PRESSURE]
+residualTol = 1e-04
+
+[FLUID VELOCITY]
+# hill and top walls: no penetration, traction from the wall model
+boundaryTypeMap = zeroDirichletN/udfNeumann
+viscosity = 1/10595
+rho = 1.0
+residualTol = 1e-06
+
+[CASEDATA]
+number_elements_x = 50
+number_elements_y = 10
+number_elements_z = 25
+# averages start at statsStart (h/U_b) and are written every statsInterval steps
+statsStart = 100
+statsInterval = 10000
+
+[SGSMODEL]
+model = vreman
+vreman_cs = 0.1
+
+[WALLMODEL]
+wm_boundary_ids = 1
+wm_witness_dist = 0.1
+wm_sample_field = instantaneous
