@@ -173,6 +173,7 @@ static std::vector<std::string> meshKeys = {
     {"partitioner"},
     {"file"},
     {"connectivitytol"},
+    {"slipedgeangle"},
     {"boundaryidmapfluid"},
     {"boundaryidmap"},
     {"hrefine"},

@@ -21,6 +21,11 @@ void parseMeshSection(const int rank, setupAide &options, inipp::Ini *ini)
       options.setArgs("MESH CONNECTIVITY TOL", meshConTol);
     }
 
+    std::string slipEdgeAngle;
+    if (ini->extract("mesh", "slipedgeangle", slipEdgeAngle)) {
+      options.setArgs("MESH SLIP EDGE ANGLE", slipEdgeAngle);
+    }
+
     std::string boundaryIDs;
     if (ini->extract("mesh", "boundaryidmap", boundaryIDs)) {
       options.setArgs("MESH BOUNDARY ID MAP", boundaryIDs);
