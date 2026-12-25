@@ -7,7 +7,7 @@
                                 const dlong offset,
                                 const dfloat nu,
                                 const dfloat rho,
-                                const dfloat y,
+                                @ restrict const dfloat *wallY,
                                 @ restrict const dfloat *witU,
                                 @ restrict const dfloat *wallN,
                                 @ restrict const dfloat *wallT1,
@@ -25,6 +25,7 @@
       const dfloat un = u0 * n0 + u1 * n1 + u2 * n2;
       const dfloat t0 = u0 - un * n0, t1 = u1 - un * n1, t2 = u2 - un * n2;
       const dfloat U = sqrt(t0 * t0 + t1 * t1 + t2 * t2);
+      const dfloat y = wallY[n];
 
       dfloat utau = 0;
       if (y > 0 && U > 1.0e-10) {
@@ -67,6 +68,24 @@
       utauOut[n] = utau;
       tauMag[n] = tmag * U;
       tauT1[v] = tmag * (t0 * wallT1[3 * n + 0] + t1 * wallT1[3 * n + 1] + t2 * wallT1[3 * n + 2]);
+    }
+  }
+}
+
+// velocity at the opposite-face node of each wall node (wm_sample_location = face)
+@kernel void wallModelGather(const dlong nWall,
+                             const dlong nAlloc,
+                             const dlong offset,
+                             @ restrict const dlong *sampleToV,
+                             @ restrict const dfloat *U,
+                             @ restrict dfloat *witU)
+{
+  for (dlong n = 0; n < nWall; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < nWall) {
+      const dlong v = sampleToV[n];
+      witU[0 * nAlloc + n] = U[v + 0 * offset];
+      witU[1 * nAlloc + n] = U[v + 1 * offset];
+      witU[2 * nAlloc + n] = U[v + 2 * offset];
     }
   }
 }

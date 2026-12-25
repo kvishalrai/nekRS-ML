@@ -19,7 +19,8 @@ boundaryTypeMap = zeroDirichletN/udfNeumann, ...
 
 [WALLMODEL]
 wm_boundary_ids = 1               # boundary IDs with the wall model, comma separated
-wm_witness_dist = 0.1             # sampling distance from the wall
+wm_sample_location = witness      # witness: wm_witness_dist along the normal; face: opposite-face node
+wm_witness_dist = 0.1             # sampling distance from the wall (witness)
 wm_sample_field = instantaneous   # or walave: velocity filtered in time
 period_walave = 1.0               # filter period for walave
 wm_update_stride = 1              # steps between updates
@@ -46,6 +47,11 @@ void UDF_LoadKernels(deviceKernelProperties &kernelInfo) { wallModel::registerKe
 void UDF_Setup() { wallModel::setup(); }
 void UDF_ExecuteStep(double time, int tstep) { ...; wallModel::update(time, tstep); }
 ```
+
+With `wm_sample_location = face` each wall node samples the node on the
+opposite face of its wall element, on the same reference line, at height
+(x_s - x_w) . n (as SOD2D `ex_type_face`). No point search is needed, so it
+works where witness points would fall outside the mesh (concave corners).
 
 `update` goes last in `UDF_ExecuteStep`, so the model sees the end-of-step
 field; the call at step 0 sets the traction for the first step. The traction

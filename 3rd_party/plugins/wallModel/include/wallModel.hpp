@@ -25,7 +25,8 @@ namespace wallModel
 struct config_t {
   std::string law = "reichardt";
   std::vector<int> bIDs = {1};
-  dfloat witnessDist = 0.1;                // sampling distance from the wall
+  std::string sampleLocation = "witness";  // or face: node on the opposite face of the wall element
+  dfloat witnessDist = 0.1;                // sampling distance from the wall (witness)
   std::string sampleField = "instantaneous"; // or walave
   dfloat periodWalave = 1.0;               // time filter of walave
   int stride = 1;                          // steps between updates
@@ -45,10 +46,13 @@ inline dfloat nu = 0, rho = 1;
 
 // never deleted: findpts must not be freed after MPI_Finalize
 inline pointInterpolation_t *interp = nullptr;
-inline occa::kernel reichardtKernel;
+inline occa::kernel reichardtKernel, gatherKernel;
 
 inline occa::memory o_wallN, o_wallT1; // nWall x 3
 inline occa::memory o_wallToV;         // volume index of each wall node
+inline occa::memory o_sampleToV;       // volume index of the opposite-face node (face)
+inline occa::memory o_wallY;           // sampling height of each wall node
+inline dfloat yMin = 0, yMax = 0;      // range of the sampling height
 inline occa::memory o_witU;            // 3 x nAlloc, velocity at the sampling points
 inline occa::memory o_utau, o_tauMag;  // nWall, for the monitor
 inline occa::memory o_tauT1;           // volume field, tau_w . t1 at the wall nodes
@@ -82,6 +86,7 @@ inline void readConfig()
     cfg.bIDs = parseIntList(ids);
   }
   par->extract(sec, "wm_law", cfg.law);
+  par->extract(sec, "wm_sample_location", cfg.sampleLocation);
   par->extract(sec, "wm_witness_dist", cfg.witnessDist);
   par->extract(sec, "wm_sample_field", cfg.sampleField);
   par->extract(sec, "period_walave", cfg.periodWalave);
@@ -95,7 +100,9 @@ inline void readConfig()
   check(cfg.law == "reichardt", "wm_law must be reichardt");
   check(cfg.sampleField == "instantaneous" || cfg.sampleField == "walave",
         "wm_sample_field must be instantaneous or walave");
-  check(cfg.witnessDist > 0, "wm_witness_dist must be > 0");
+  check(cfg.sampleLocation == "witness" || cfg.sampleLocation == "face",
+        "wm_sample_location must be witness or face");
+  check(cfg.sampleLocation == "face" || cfg.witnessDist > 0, "wm_witness_dist must be > 0");
   check(cfg.stride >= 1, "wm_update_stride must be >= 1");
   check(!cfg.bIDs.empty(), "wm_boundary_ids is empty");
 }
@@ -126,8 +133,28 @@ inline void setupWall()
   mesh->o_sgeo.copyTo(sgeo.data());
   auto [x, y, z] = mesh->xyzHost();
 
-  std::vector<dlong> wallToV, wallElem;
-  std::vector<dfloat> wallN, wallT1, xs, ys, zs;
+  const bool face = cfg.sampleLocation == "face";
+  const int Nq = mesh->Nq;
+
+  // per face: the reference coordinate (0 r, 1 s, 2 t) that is fixed, and its index
+  std::vector<int> fixDir(mesh->Nfaces, -1), fixIdx(mesh->Nfaces, -1);
+  for (int f = 0; f < mesh->Nfaces; f++) {
+    for (int d = 0; d < 3; d++) {
+      int stride = (d == 0) ? 1 : (d == 1) ? Nq : Nq * Nq;
+      const int c0 = (mesh->faceNodes[f * mesh->Nfp] / stride) % Nq;
+      bool fixed = true;
+      for (int m = 1; m < mesh->Nfp; m++) {
+        fixed = fixed && ((mesh->faceNodes[f * mesh->Nfp + m] / stride) % Nq == c0);
+      }
+      if (fixed) {
+        fixDir[f] = d;
+        fixIdx[f] = c0;
+      }
+    }
+  }
+
+  std::vector<dlong> wallToV, wallElem, sampleToV;
+  std::vector<dfloat> wallN, wallT1, wallY, xs, ys, zs;
   for (dlong e = 0; e < mesh->Nelements; e++) {
     for (int f = 0; f < mesh->Nfaces; f++) {
       const int bID = mesh->EToB[f + mesh->Nfaces * e];
@@ -163,9 +190,25 @@ inline void setupWall()
           wallN.push_back(n[d]);
           wallT1.push_back(t1[d]);
         }
-        xs.push_back(x[idM] + cfg.witnessDist * n[0]);
-        ys.push_back(y[idM] + cfg.witnessDist * n[1]);
-        zs.push_back(z[idM] + cfg.witnessDist * n[2]);
+        if (face) {
+          // mirror the fixed coordinate: node on the opposite face, same line
+          const int d = fixDir[f];
+          const int stride = (d == 0) ? 1 : (d == 1) ? Nq : Nq * Nq;
+          const int l = idM - e * mesh->Np;
+          const int c = (l / stride) % Nq;
+          const dlong idS = e * mesh->Np + l + (Nq - 1 - 2 * c) * stride;
+          const dfloat dx[3] = {x[idS] - x[idM], y[idS] - y[idM], z[idS] - z[idM]};
+          const dfloat dn = dx[0] * n[0] + dx[1] * n[1] + dx[2] * n[2];
+          const dfloat dl = std::sqrt(dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+          // wall-normal height; distance if the element is badly skewed
+          sampleToV.push_back(idS);
+          wallY.push_back((dn > 0.1 * dl) ? dn : dl);
+        } else {
+          wallY.push_back(cfg.witnessDist);
+          xs.push_back(x[idM] + cfg.witnessDist * n[0]);
+          ys.push_back(y[idM] + cfg.witnessDist * n[1]);
+          zs.push_back(z[idM] + cfg.witnessDist * n[2]);
+        }
       }
     }
   }
@@ -188,6 +231,20 @@ inline void setupWall()
   o_witU = platform->device.malloc<dfloat>(3 * nAlloc);
   o_utau = platform->device.malloc<dfloat>(nAlloc);
   o_tauMag = platform->device.malloc<dfloat>(nAlloc);
+  o_wallY = toDevice(wallY, nAlloc);
+
+  yMin = wallY.empty() ? 1e30 : *std::min_element(wallY.begin(), wallY.end());
+  yMax = wallY.empty() ? 0 : *std::max_element(wallY.begin(), wallY.end());
+  MPI_Allreduce(MPI_IN_PLACE, &yMin, 1, MPI_DFLOAT, MPI_MIN, platform->comm.mpiComm());
+  MPI_Allreduce(MPI_IN_PLACE, &yMax, 1, MPI_DFLOAT, MPI_MAX, platform->comm.mpiComm());
+
+  if (face) {
+    o_sampleToV = platform->device.malloc<dlong>(nAlloc);
+    if (nWall) {
+      o_sampleToV.copyFrom(sampleToV.data(), nWall);
+    }
+    return;
+  }
 
   // locate the points and interpolate the coordinates back; returns the points that came out wrong
   auto o_xyz = platform->device.malloc<dfloat>(3 * nrs->fieldOffset);
@@ -294,6 +351,7 @@ inline void registerKernels(occa::properties kernelInfo)
     platform->kernelRequests.add(req, file, kernelInfo);
   } else {
     detail::reichardtKernel = platform->kernelRequests.load(req, "wallModelReichardt");
+    detail::gatherKernel = platform->kernelRequests.load(req, "wallModelGather");
     detail::kernelsLoaded = true;
   }
 }
@@ -328,8 +386,13 @@ inline void setup()
   long long nwg = nWall;
   MPI_Allreduce(MPI_IN_PLACE, &nwg, 1, MPI_LONG_LONG, MPI_SUM, platform->comm.mpiComm());
   if (platform->comm.mpiRank() == 0) {
-    printf("wallModel: %s law, %lld wall nodes, sampling at %g, %s velocity", cfg.law.c_str(), nwg,
-           cfg.witnessDist, cfg.sampleField.c_str());
+    if (cfg.sampleLocation == "face") {
+      printf("wallModel: %s law, %lld wall nodes, sampling at the opposite face (y %g to %g), %s velocity",
+             cfg.law.c_str(), nwg, yMin, yMax, cfg.sampleField.c_str());
+    } else {
+      printf("wallModel: %s law, %lld wall nodes, sampling at %g, %s velocity", cfg.law.c_str(), nwg,
+             cfg.witnessDist, cfg.sampleField.c_str());
+    }
     if (cfg.sampleField == "walave") {
       printf(" (period %g)", cfg.periodWalave);
     }
@@ -356,13 +419,19 @@ inline void update(double time, int tstep)
   const bool timed = cfg.costTimers && tstep > cfg.costSkip;
   const double t0 = timed ? now() : 0;
 
-  // findpts eval is collective, every rank calls it
   const auto &o_U = (cfg.sampleField == "walave") ? o_Uwal : nrs->fluid->o_U;
-  interp->eval(3, nrs->fieldOffset, o_U, nAlloc, o_witU);
+  if (cfg.sampleLocation == "face") {
+    if (nWall) {
+      gatherKernel(nWall, nAlloc, nrs->fieldOffset, o_sampleToV, o_U, o_witU);
+    }
+  } else {
+    // findpts eval is collective, every rank calls it
+    interp->eval(3, nrs->fieldOffset, o_U, nAlloc, o_witU);
+  }
   const double t1 = timed ? now() : 0;
 
   if (nWall) {
-    reichardtKernel(nWall, nAlloc, nrs->fieldOffset, nu, rho, cfg.witnessDist, o_witU, o_wallN, o_wallT1,
+    reichardtKernel(nWall, nAlloc, nrs->fieldOffset, nu, rho, o_wallY, o_witU, o_wallN, o_wallT1,
                     o_wallToV, o_utau, o_tauMag, o_tauT1, platform->app->bc->o_usrwrk);
   }
   if (timed) {
